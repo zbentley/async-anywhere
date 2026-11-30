@@ -12,13 +12,16 @@ from contextlib import suppress
 from weakref import WeakSet
 
 import pytest
-import uvloop
 from _pytest.threadexception import ThreadExceptionMeta, thread_exceptions as thread_exceptions_key
 
 from async_anywhere.executors import _fork_safety
 from async_anywhere.executors.singleton import SingletonEventLoopExecutor
 
 pytest.register_assert_rewrite("tests.test_executors.utils")  # Before test modules import it
+
+UVLOOP = sys.platform != "win32"  # uvloop has no Windows build: see pyproject.toml
+if UVLOOP:
+    import uvloop
 
 
 def pytest_addoption(parser):
@@ -50,12 +53,13 @@ def pytest_generate_tests(metafunc):
     if "anyio_backend" in metafunc.fixturenames:
         backends = {
             "asyncio": ("asyncio", {}),
-            "uvloop": ("asyncio", {"loop_factory": uvloop.new_event_loop}),
             # A timeout's signal fails a test that hangs, but anyio's trio runner then waits forever for the run to end
             "trio": pytest.param(("trio", {}), marks=pytest.mark.timeout(method="thread")),
         }
+        if UVLOOP:
+            backends["uvloop"] = ("asyncio", {"loop_factory": uvloop.new_event_loop})
         marker = metafunc.definition.get_closest_marker("backends")
-        names = marker.args if marker else ("asyncio", "uvloop")
+        names = [name for name in (marker.args if marker else ("asyncio", "uvloop")) if UVLOOP or name != "uvloop"]
         metafunc.parametrize("anyio_backend", [backends[name] for name in names], ids=names)
 
 
