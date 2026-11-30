@@ -5,14 +5,11 @@ from __future__ import annotations
 import pytest
 
 from async_anywhere.executors import EventLoopExecutor
-from tests.conftest import UVLOOP
-
-if UVLOOP:
-    import uvloop
+from tests.conftest import uvloop
 
 
 @pytest.fixture(
-    autouse=True, params=["asyncio", "uvloop"] if UVLOOP else ["asyncio"], ids=lambda name: f"executor-{name}"
+    autouse=True, params=["asyncio"] if uvloop is None else ["asyncio", "uvloop"], ids=lambda name: f"executor-{name}"
 )
 def executor_loop(request, monkeypatch):
     """The loop workers run on, unless a test gives them a loop_factory: asyncio's own, or uvloop's."""

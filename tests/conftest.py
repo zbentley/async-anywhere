@@ -19,8 +19,9 @@ from async_anywhere.executors.singleton import SingletonEventLoopExecutor
 
 pytest.register_assert_rewrite("tests.test_executors.utils")  # Before test modules import it
 
-UVLOOP = sys.platform != "win32"  # uvloop has no Windows build: see pyproject.toml
-if UVLOOP:
+if sys.platform == "win32":
+    uvloop = None  # No Windows build: see pyproject.toml
+else:
     import uvloop
 
 
@@ -56,10 +57,14 @@ def pytest_generate_tests(metafunc):
             # A timeout's signal fails a test that hangs, but anyio's trio runner then waits forever for the run to end
             "trio": pytest.param(("trio", {}), marks=pytest.mark.timeout(method="thread")),
         }
-        if UVLOOP:
+        if uvloop is not None:
             backends["uvloop"] = ("asyncio", {"loop_factory": uvloop.new_event_loop})
         marker = metafunc.definition.get_closest_marker("backends")
-        names = [name for name in (marker.args if marker else ("asyncio", "uvloop")) if UVLOOP or name != "uvloop"]
+        names = [
+            name
+            for name in (marker.args if marker else ("asyncio", "uvloop"))
+            if uvloop is not None or name != "uvloop"
+        ]
         metafunc.parametrize("anyio_backend", [backends[name] for name in names], ids=names)
 
 
