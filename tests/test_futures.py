@@ -7,9 +7,11 @@ import concurrent.futures
 import gc
 import os
 import re
+import sys
 import threading
 import time
 import traceback
+import warnings
 import weakref
 
 import anyio
@@ -552,7 +554,10 @@ async def test_awaiting_in_a_trio_run_inside_an_asyncio_task_waits_on_trio():
         return await future
 
     threading.Timer(0.01, future.set_result, args=("done",)).start()
-    assert trio.run(in_trio) == "done"
+    with warnings.catch_warnings():
+        if sys.platform == "win32":  # asyncio's ProactorEventLoop has a wakeup fd too, which trio's run puts back
+            warnings.filterwarnings("ignore", "It looks like Trio's signal handling code", RuntimeWarning)
+        assert trio.run(in_trio) == "done"
 
 
 def test_cancelling_from_several_threads_at_once_notifies_once(scale):

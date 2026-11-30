@@ -57,13 +57,13 @@ dev = [
   "sphinx-autodoc-typehints>=3.17.7",
   "trio>=0.35.0",
   "typeguard>=4.6.1",
-  "uvloop>=0.23.0",
+  "uvloop>=0.23.0; sys_platform != 'win32'",  # No Windows build
   "xdoctest[colors]>=1.3.2",
 ]
 
 [project.urls]
 Changelog = "https://github.com/zbentley/async-anywhere/releases"
-Documentation = "https://async-anywhere.readthedocs.io"
+Documentation = "https://zbentley.github.io/async-anywhere/"
 Homepage = "https://github.com/zbentley/async-anywhere"
 Issues = "https://github.com/zbentley/async-anywhere/issues"
 Repository = "https://github.com/zbentley/async-anywhere"
@@ -88,7 +88,7 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 pythonpath = ["src", "."]
 timeout = 30  # pytest-timeout: dumps every thread's stack and fails the test
-timeout_method = "signal"
+# No timeout_method: pytest-timeout's default is signal, or thread on Windows, which has no SIGALRM
 filterwarnings = [
   "error",
   "ignore:This process .* is multi-threaded:DeprecationWarning",  # From os.fork(), in tests that fork
