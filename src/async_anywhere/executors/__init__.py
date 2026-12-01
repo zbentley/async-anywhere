@@ -665,6 +665,9 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             self.logger.log(level, msg, *args, **kwargs)
 
     def _after_state_change(self, old_state: State, new_state: State, data: Any):
+        """
+        :meta private:
+        """
         # Under _condition, so only the first stop (the one that enters Stopping) logs
         if new_state is self.Stopping:
             # Naming what recorded the stop: past _log(), _after_state_change(), the two transition methods, and
