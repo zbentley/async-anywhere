@@ -157,6 +157,13 @@ class ConditionProtected[T](threading.Condition):
             self._reset_after_fork()
         return self._lock.acquire(blocking, timeout)
 
+    def wait(self, timeout: float | None = None) -> bool:
+        # Checked before its waiter is added, as acquiring is: else the forking thread, holding it across the fork, would
+        # add its waiter to the copy of a list of others', which the next thread to take it would clear, waiter and all
+        if self._forks != fork_safety.forks:
+            self._reset_after_fork()
+        return super().wait(timeout)
+
     def locked(self) -> bool:
         return self._lock.locked()
 
@@ -185,9 +192,10 @@ class ConditionProtected[T](threading.Condition):
                 # distinguish between "a forked child process that held a lock at the moment of fork" and "a new thread started
                 # in a forked child process that wants to use a fork-tainted lock". _is_owned() lies after fork because glibc
                 # can report nonexistent thread IDs after a fork.
-                # TODO fix: if a thread created in the child reuses a vanished thread's ident and then forks again, an instance
-                #   that wasn't interacted with in between will be wrongly kept in that grandchild.
-                if f" owner={fork_safety.forked_by} " not in repr(self._lock):
+                # Kept only if held by the thread that forked every process since it was made, or last reset: any other
+                # holder vanished at some fork, and a thread here given its ident (as glibc reuses theirs) isn't it
+                forkers = fork_safety.forked_by[self._forks :]
+                if any(ident != forkers[-1] for ident in forkers) or f" owner={forkers[-1]} " not in repr(self._lock):
                     self._lock._at_fork_reinit()
                 self._forks = fork_safety.forks
         finally:

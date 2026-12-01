@@ -5,7 +5,6 @@ from __future__ import annotations
 import concurrent.futures
 import gc
 import os
-import sys
 import threading
 import time
 import weakref
@@ -254,10 +253,10 @@ def test_a_forked_process_finds_its_forking_thread_or_a_vanished_one_named_as_ho
     with mine:  # Held by this, the forking thread, as the process forks
         with forked() as f:
             if f.child:
-                assert fork_safety.forked_by == threading.get_ident()
-                assert f" owner={fork_safety.forked_by} " in repr(mine)
+                assert fork_safety.forked_by[-1] == threading.get_ident()
+                assert f" owner={fork_safety.forked_by[-1]} " in repr(mine)
                 assert f" owner={holder_ident[0]} " in repr(theirs)  # A thread that isn't here
-                assert f" owner={fork_safety.forked_by} " not in repr(theirs)
+                assert f" owner={fork_safety.forked_by[-1]} " not in repr(theirs)
     release.set()
     holder.join(2)
 
@@ -306,6 +305,61 @@ def test_a_forked_process_resets_a_condition_a_vanished_thread_held_though_a_thr
             thread.start()
             assert entered.wait(2)
             thread.join(2)
+    release.set()
+    holder.join(2)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_forked_process_wakes_its_forking_thread_waiting_on_a_condition_it_held_across_the_fork():
+    condition = ConditionProtected(None)
+
+    def wait():  # Waiting as the process forks: its waiter, copied into the child, is of a thread that isn't there
+        with condition:
+            condition.wait(10)
+
+    def notify():
+        time.sleep(0.1)  # Until the forking thread waits
+        with condition:  # The first to take it here, as the forking thread waits
+            condition.notify()
+
+    waiter = threading.Thread(target=wait)
+    waiter.start()
+    while len(condition._waiters) == 0:  # Until wait() is waiting
+        time.sleep(0.001)
+    with condition:  # Held by this, the forking thread, as the process forks
+        with forked() as f:
+            if f.child:
+                notifier = threading.Thread(target=notify)
+                notifier.start()
+                assert condition.wait(2)  # Woken: its waiter kept, and not the copied one, which notify() mustn't count
+                notifier.join(2)
+    with condition:
+        condition.notify_all()
+    waiter.join(2)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_twice_forked_process_resets_a_condition_held_as_the_first_fork_though_its_holders_ident_made_the_second():
+    held, holding, release, holder_ident = ConditionProtected(None), threading.Event(), threading.Event(), []
+
+    def hold():
+        with held:  # As the process forks
+            holder_ident.append(threading.get_ident())
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(2)
+    with forked() as f:
+        if f.child:
+            with forked() as grandchild:
+                if grandchild.child:
+                    # As if a thread made in the child, given the holder's ident (glibc reuses vanished threads'), had
+                    # forked this process, nothing in the child having used the condition
+                    fork_safety.forked_by = (*fork_safety.forked_by[:-1], holder_ident[0])
+                    with held:  # Rather than waiting for the lock, which no thread here holds
+                        pass
     release.set()
     holder.join(2)
 

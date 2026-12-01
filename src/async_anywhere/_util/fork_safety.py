@@ -14,7 +14,7 @@ from async_anywhere import _util  # The package, mid-import as it imports this: 
 # builds don't contend on its refcount
 forks = 0
 resetting = threading.RLock()  # Held by any thread resetting such an object, so that no two reset one
-forked_by: int | None = None  # The ident of the thread that forked this process, the one there that can hold such locks
+forked_by: tuple[int, ...] = ()  # The ident of the thread that forked each of those processes: the last, this one
 
 
 class _ForkAware(Protocol):
@@ -112,7 +112,7 @@ class ForkSafeInstanceTracker(set):
         global forks, resetting, forked_by
         forks += 1
         resetting = threading.RLock()  # A thread that isn't here may have held it
-        forked_by = threading.get_ident()
+        forked_by = (*forked_by, threading.get_ident())
         # Reset each future's internal state in one pass, then run any callbacks in another pass. Otherwise, callbacks
         # on one AwaitableFuture that mutate another AwaitableFuture's state might hang/deadlock due to misaligned
         # threading.Conditions after fork.
