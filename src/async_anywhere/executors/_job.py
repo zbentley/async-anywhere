@@ -38,9 +38,9 @@ class _ExecutorJob(AwaitableFuture):
                 task = loop.create_task(self._target, eager_start=True)
             else:  # Started eagerly or not, as the factory decides
                 task = loop.create_task(self._target)
-        except (
-            Exception
-        ) as ex:  # A task factory raising, say: else its waiters hang, as asyncio only logs a callback's error
+        except Exception as ex:
+            # If something goes wrong creating the task (e.g. a busted task factory, OOM, whatever), clean up state so
+            # that things don't hang waiting on it.
             if getcoroutinestate(job := self._target) != CORO_CREATED:  # Its first step ran, so _job() handled it
                 raise
             reported = self.set_exception_if_not_done(ex)
