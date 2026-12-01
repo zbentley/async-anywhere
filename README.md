@@ -111,7 +111,7 @@ executor.shutdown(wait=True, cancel_futures=True).result()
 
 ### Compatibility
 
-This library is tested and used in production on Linux and MacOS systems. BSDs are likely supported, but tests on those systems have not yet been performed. Windows support is planned.
+This library is tested and used in production on Windows, Linux, and MacOS systems. BSDs are likely supported, but tests on those systems have not yet been performed.
 
 `async-anywhere` supports:
 
