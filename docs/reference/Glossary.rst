@@ -36,7 +36,9 @@ Glossary
     cancel
         (as pertains to :term:`code in an executor`)
 
-        Call ``.cancel()`` on an asyncio.Task running in an executor. See :ref:`cancellation` for details.
+        Call ``.cancel()`` on an ``AwaitableFuture``, ``concurrent.futures.Future``, ``asyncio.Future``, or ``asyncio.Task`` running in an executor or a future corresponding to that task. See :ref:`cancellation` for details.
+
+        Note that not all *cancelled* futures/tasks are :term:`completed`; ``cancel()`` can be called on tasks/futures/coroutines that subsequently continue running (as with ``asyncio.shield()``). Depending on how you're waiting on a task/future, the act of cancelling it may or may not leave it running in the background.
 
     complete
     completed
@@ -44,8 +46,9 @@ Glossary
         (as pertains to :py:class:`AwaitableFuture`, :py:obj:`asyncio.Future`, :py:obj:`asyncio.Task`, or :py:obj:`concurrent.futures.Future`)
 
         Mark a future or task as done by doing exactly one of:
-        - Cancelling it.
-        - Setting its result.
-        - Setting its exception.
+
+            - Cancelling it *and then waiting for it to become done*. Cancellation alone does not complete a future; see :term:`cancel`.
+            - Setting its result.
+            - Setting its exception.
 
         A task/future is completed if ``future.done() == True``.
