@@ -27,6 +27,32 @@ Neither `asgiref` nor AnyIO provides:
 - Documented, specific semantics with regards to cancellation of jobs running on the captive event loop.
 - Documented fork-safety semantics.
 
+## Alternatives
+
+There are a ton of libraries on PyPi which perform a similar function to `EventLoopExecutor` (e.g. [palitra](https://pypi.org/project/palitra/) or [async-utils](https://pypi.org/project/mikeshardmind-async-utils/)): they wrap an event loop in a thread and route work to/from it.
+
+However, all of those libraries that we have found are built around specific runtime assumptions (regarding, for example, fork safety; whether code will be waited on from async or synchronous code; whether running jobs should be cancelled; what event loops should be used). Environments which violate those assumptions either are not supported or cause surprising failures.
+
+`EventLoopExecutor` takes inspiration from such tools and aims to provide a superset of many of their features such that it can work in a wider range of environments:
+
+- Job futures can be blocked on or `await`ed from any thread or event loop any number of times.
+- Work can be requested and `await`ed from outside **or** inside the executor.
+- Sane, documented cancellation semantics: jobs can be cancelled from outside or inside the executor.
+- Orderly shutdown with documented semantics for cancelling running jobs and blocking new jobs.
+- Automatic prevention of deadlocks when a job waits for itself within the executor.
+- Optional idle timeouts: executors will shut themselves down after a specified TTL.
+- Documented fork safety semantics. Executors and job futures will never deadlock if used from forked processes, and more.
+- Submitting a job to an executor will not block, even if the executor is stuck.
+- Executors can optionally have a "main task" running in the background, which causes the executor to shut down when it completes.
+- Optional customization of what event loop should run inside the executor.
+- Code can detect the executor it is running within, if any.
+- Jobs can automatically be `await`ed on from `asyncio`, `trio`, `anyio`, and more without special handling.
+- Correct and non-reference-leaking exception propagation from jobs to callers.
+- Support for many stdlib APIs that work with `concurrent.futures.Executor` instances.
+- Executors use daemon threads, and so cannot block interpreter shutdown.
+- Observable running/stopping/stopped state.
+- Competitive overhead/performance versus the standard library and other available async-bridging libraries.
+
 ## Other Libraries
 
 Many other libraries address these issues in a purpose-specific way:

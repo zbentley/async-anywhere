@@ -12,12 +12,10 @@
 
 A library of tools which address common Python concurrency needs. It helps with bridging between blocking threads and `async` event loops, modelling state machines and state transitions, adding fork-safety semantics for common concurrency primitives, and more.
 
-If you are struggling with code that needs to coordinate between multiple threads and event loops (even if you're not using `async`/`await` anywhere), dealing with deadlocks caused by interacting with `Future` objects after a `fork(2)`, or you need to maintain stateful/continuously-running `async` components of a larger program, this library may help!
-
 It includes:
 
-- [`AwaitableFuture`](https://async-anywhere.readthedocs.io/en/latest/reference/futures/awaitable.html#async_anywhere.futures.AwaitableFuture), a `concurrent.futures.Future` which can be blocked on or `await`ed on from any number of event loops or threads. It supports configurable cancellation behavior, `fork(2)` safety, lock-free operation on many paths that the stdlib serializes, and more.
-- [`EventLoopExecutor`](https://async-anywhere.readthedocs.io/en/latest/reference/executors/EventLoopExecutor.html#async_anywhere.executors.EventLoopExecutor), a `concurrent.futures.Executor` which runs **`async`** code on a thread, and whose results can be waited on from anywhere. It supports idle expiration, calling into itself from within its captive thread, `fork(2)` safety, task cancellation, controlled shutdown, "parent" functions which own the event loop, and more.
+- [`AwaitableFuture`](https://async-anywhere.readthedocs.io/en/latest/reference/futures/awaitable.html#async_anywhere.futures.AwaitableFuture), a `concurrent.futures.Future` that can be used to model eventual computations, caches, and more. Can be `await`ed on from any thread or event loop (including Trio, anyio, and more) or blocked on with a timeout, any number of times. They have configurable, documented cancellation and fork-safety behavior, and perform better than `concurrent.futures.Future` and `asyncio.Future` in many cases. 
+- [`EventLoopExecutor`](https://async-anywhere.readthedocs.io/en/latest/reference/executors/EventLoopExecutor.html#async_anywhere.executors.EventLoopExecutor), a `concurrent.futures.Executor` which runs **`async`** code on a thread, and whose results can be waited on from anywhere. It supports idle expiration, calling into itself from within its captive thread, fork safety, task cancellation, controlled shutdown, "parent" functions which own the event loop, and more.
 - [`StateTracker`](https://async-anywhere.readthedocs.io/en/latest/reference/state_tracker/StateTracker.html#async_anywhere.state_tracker.StateTracker), a "state machine lite" which allows a class to transition between one of several declared states, and allows other code to wait for the tracker to enter one or more states in an `async`- and thread-agnostic way.
 - Several other tools and utilities related to Python concurrency management.
 
@@ -40,6 +38,67 @@ uv add async-anywhere
 `async-anywhere` is a pure-Python library with no required compiled components, and aims to have as few pure-python transitive dependencies as possible.
 
 ## Examples
+
+### `EventLoopExecutor`
+
+```python
+from async_anywhere.executors import EventLoopExecutor
+import asyncio
+
+executor = EventLoopExecutor(idle_timeout=10)  # Dies if not given work to do for 10 seconds
+
+async def job(arg, result):
+    await asyncio.sleep(arg)
+    return result
+
+fut = executor.submit(job, 1, "Hello from a captive loop after 1 second!")
+
+
+@executor.bridge
+async def runs_in_captive_loop_thread():
+    print("Hello from a captive event loop on a dedicated thread!")
+    print(await executor.submit(job, 1, "Called from inside the executor!"))
+    print(await fut)  # Await futures from anywhere
+
+
+async def wait_for_executor():
+    await runs_in_captive_loop_thread()  # Wait for results from async code
+    print(await fut)  # Wait from futures from any loop/thread
+
+
+asyncio.run(wait_for_executor())
+print(fut.result(timeout=2))  # ...or from blocking code.
+
+
+# Wait for executors to shut down from async code
+async def finish():
+    await executor.shutdown(wait=False, cancel_futures=True)
+
+
+# ...or synchronous code
+executor.shutdown(wait=True, cancel_futures=True).result()
+
+```
+
+`EventLoopExecutor` is ideal for integrating third-party `async` code that wants to own the event loop/entry point (e.g. [`discordpy`](https://discordpy.readthedocs.io/en/stable/quickstart.html)) into a larger program that may not be `async`, may block the event loop, or may use multiple event loop runtimes. It's most useful when you need more than `asgiref.async_to_sync` can provide. Notable features include:
+
+- Job futures can be blocked on or `await`ed from any thread or event loop any number of times.
+- Work can be requested and `await`ed from outside **or** inside the executor.
+- Sane, documented cancellation semantics: jobs can be cancelled from outside or inside the executor.
+- Orderly shutdown with documented semantics for cancelling running jobs and blocking new jobs.
+- Automatic prevention of deadlocks when a job waits for itself within the executor.
+- Optional idle timeouts: executors will shut themselves down after a specified TTL.
+- Documented fork safety semantics. Executors and job futures will never deadlock if used from forked processes, and more.
+- Submitting a job to an executor will not block, even if the executor is stuck.
+- Executors can optionally have a "main task" running in the background, which causes the executor to shut down when it completes.
+- Optional customization of what event loop should run inside the executor.
+- Code can detect the executor it is running within, if any.
+- Jobs can automatically be `await`ed on from `asyncio`, `trio`, `anyio`, and more without special handling.
+- Correct and non-reference-leaking exception propagation from jobs to callers.
+- Support for many stdlib APIs that work with `concurrent.futures.Executor` instances.
+- Executors use daemon threads, and so cannot block interpreter shutdown.
+- Observable running/stopping/stopped state.
+- Competitive overhead/performance versus the standard library and other available async-bridging libraries.
 
 ### `AwaitableFuture`
 
@@ -70,44 +129,6 @@ print(loop.run_until_complete(fut))
 print(fut.result(timeout=1))
 ```
 
-### `EventLoopExecutor`
-
-```python
-from async_anywhere.executors import EventLoopExecutor
-import asyncio
-
-executor = EventLoopExecutor(idle_timeout=10)  # Dies if not given work to do for 10 seconds
-
-fut = executor.submit(asyncio.sleep, 1, result="Hello from a captive loop after 1 second!")
-
-
-@executor.bridge
-async def runs_in_captive_loop_thread():
-    print("Hello from a captive event loop on a dedicated thread!")
-    print(await executor.submit(asyncio.sleep, 1, result="Called from inside the executor!"))
-    print(await fut)  # Await futures from anywhere
-
-
-async def wait_for_executor():
-    await runs_in_captive_loop_thread()  # Wait for results from async code
-    print(await fut)  # Wait from futures from any loop/thread
-
-
-asyncio.run(wait_for_executor())
-print(fut.result(timeout=2))  # ...or from blocking code.
-
-
-# Wait for executors to shut down from async code
-async def finish():
-    await executor.shutdown(wait=False, cancel_futures=True)
-
-
-# ...or synchronous code
-executor.shutdown(wait=True, cancel_futures=True).result()
-
-```
-
-`EventLoopExecutor` is ideal for integrating third-party `async` code that wants to own the event loop/entry point (e.g. [`discordpy`](https://discordpy.readthedocs.io/en/stable/quickstart.html)) into a larger program that may not be `async`, may block the event loop, or may use multiple event loop runtimes. Useful when you need more than `asgiref.async_to_sync` can provide.
 
 ### Compatibility
 
