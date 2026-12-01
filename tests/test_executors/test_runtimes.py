@@ -157,7 +157,8 @@ async def test_parent_tasks_can_use_anyio():
         await worker.reached("child")
         assert await worker.sees() == (asyncio.CancelledError, "unset")
         stopped = await worker.shutdown(wait=False, cancel_futures=True)
-        assert stopped.args == ("(idle) manually stopped",)
+        # sees() may return before the executor thread has dropped its job, so "idle" or "tasks cancelled" both occur
+        assert stopped.args[0].endswith(") manually stopped")
         assert worker.reached("child cleaned up").done()
 
 
