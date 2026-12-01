@@ -4,6 +4,10 @@ build:
   os: ubuntu-26.04
   tools:
     python: "3.14"
+  jobs:
+    post_checkout:
+      # Exit code 183 cancels the build: only the main branch and tags get published
+      - '[ "$READTHEDOCS_VERSION_TYPE" = tag ] || [ "$READTHEDOCS_GIT_IDENTIFIER" = main ] || exit 183'
 
 python:
   install:
