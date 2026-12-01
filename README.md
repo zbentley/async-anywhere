@@ -8,7 +8,9 @@
 ![Python 3.13.3+](https://img.shields.io/badge/python-3.13.3%2B-blue)
 ![Python 3.14](https://img.shields.io/badge/python-3.14-blue)
 [![Free-threaded: tested](https://img.shields.io/badge/free--threaded-3.14t%20tested-blue)](https://github.com/zbentley/async-anywhere/blob/main/.github/workflows/test.yml)
-![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey?logo=linux&logoColor=white)
+![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey?logo=apple&logoColor=white)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNGw5LjgtMS4zdjkuNEgwem0xMC45LTEuNUwyNCAwdjExLjVIMTAuOXpNMCAxMi42aDkuOFYyMkwwIDIwLjZ6bTEwLjkgMEgyNFYyNGwtMTMuMS0xLjl6Ii8%2BPC9zdmc%2B)
 
 A library of tools which address common Python concurrency needs. It helps with bridging between blocking threads and `async` event loops, modelling state machines and state transitions, adding fork-safety semantics for common concurrency primitives, and more.
 
