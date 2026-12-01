@@ -9,9 +9,9 @@ from enum import Enum, auto
 from functools import cache
 from threading import RLock, Thread, current_thread
 from typing import final
-from weakref import ref
+from weakref import ReferenceType
 
-from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
+from async_anywhere._util import fork_safety
 from async_anywhere._util.trio import TrioRuntime
 from async_anywhere.exceptions import WouldBlock
 
@@ -27,8 +27,6 @@ class BlockingSentinel(Enum):
     BlockingNotAllowed = auto()  # Raises WouldBlock instead of blocking in all cases
 
 
-# TODO better annotate: refer to it elsewhere.
-# TODO better annotate: inline in docs.
 type BlockingEnvironments = Collection[asyncio.AbstractEventLoop | Thread | BlockingSentinel]
 
 
@@ -65,14 +63,31 @@ class Toggleable:
 
 @final
 class ConditionProtected[T](threading.Condition):
-    """A threading.Condition over an RLock, which also guards a value, which entering it gives. Never left held by a signal
-    handler's exception (see __enter__()), and reset in each child process os.fork()ed from one that has it, unless the
-    forking thread held it (see _at_fork_reinit())."""
+    """
+    :meta private:
+
+    A threading.Condition with some added behavior, used by internals of this module and *not* for public use.
+
+    Behavior:
+        - Faster construction (skips threading.Condition ctor and runs its own).
+        - Faster to use as a context manager.
+        - Context manager API is slightly more interrupt-safe than Python's, but still not perfect (see __enter__).
+        - Fork-safe (lazily, by detecting and resetting itself on-demand after fork, unlike other code in this
+          module which tends to be eagerly fork-safe).
+        - Wraps a value and produces it via acquire and context manager entry.
+
+    NB: Some hot paths don't use the context manager API because the interpreter machinery of cmgrs creates some
+    performance overhead. Using raw acquire/release is signal-safe (as much as it can be) automatically, where using
+    the context manager API requires some extra wrangling.
+    """
 
     # __exit__ is a slot, not a method: with-statements look it up on the class, whose slot descriptor gives them this
-    # instance's lock's own (C) __exit__, so leaving a with-block runs no Python frame
-    __slots__ = ("_value", "__exit__")
+    # instance's lock's own (C) __exit__, so leaving a with-block runs no Python frame. release is that one too: the
+    # same C function as the lock's release(), so letting go after acquire_value() runs none either
+    __slots__ = ("_value", "__exit__", "release", "_forks")
     __exit__: Callable[..., None]
+    release: Callable[..., None]
+    _forks: int  # fork_safety.forks as it was made, or last reset: see _reset_after_fork()
 
     def __init__(self, value: T):
         # threading.Condition.__init__()'s fields, set without calling it, or its checks of what an RLock has: this is
@@ -81,13 +96,13 @@ class ConditionProtected[T](threading.Condition):
         # forwarder's entry runs a check, where a KeyboardInterrupt would leave wait() without the lock back. The rest are
         # forwarded below, saving each construction their bound methods.
         self._lock = lock = RLock()
-        self.acquire = lock.acquire
         self._is_owned = lock._is_owned
         self._acquire_restore = lock._acquire_restore
-        self.__exit__ = lock.__exit__
+
+        self.__exit__ = self.release = lock.__exit__  # Bound once, for both
         self._waiters = deque()
         self._value = value
-        _conditions.ensure_registered(self)
+        self._forks = fork_safety.forks
 
     def __enter__(self) -> T:
         """
@@ -119,8 +134,10 @@ class ConditionProtected[T](threading.Condition):
         facilities for interrupt-safe Python code. If you want that, run your whole program inside an event loop, move
         signal-sensitive code onto a thread, or use Trio.
         """
+        if self._forks != fork_safety.forks:
+            self._reset_after_fork()
         try:
-            self.acquire()
+            self._lock.acquire()
         except BaseException:
             try:
                 # The lock's own (C) release(), not this class's: entering a Python one runs a check before letting go
@@ -130,8 +147,15 @@ class ConditionProtected[T](threading.Condition):
             raise
         return self._value
 
-    def release(self):
-        self._lock.release()
+    # For hot paths, which skip with-statements: `value = c.acquire_value()`, then `try:`, with `c.release()` in its
+    # finally. Outside the try: once it returns, the lock is held, and no signal handler runs before the try begins
+    acquire_value = __enter__
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        # A method, not the lock's own, as stdlib code calls it: concurrent.futures.wait() and as_completed()
+        if self._forks != fork_safety.forks:
+            self._reset_after_fork()
+        return self._lock.acquire(blocking, timeout)
 
     def locked(self) -> bool:
         return self._lock.locked()
@@ -140,26 +164,55 @@ class ConditionProtected[T](threading.Condition):
         return self._lock._release_save()
 
     def replace_value(self, value: T) -> T:
-        """Replaces the value. Not thread-safe unless called inside this class's context manager."""
+        """Replaces the value. Not thread-safe unless called while the lock is held."""
         self._value = value
         return value
 
-    def _at_fork_reinit(self):
-        # As threading.Condition's, but leaving the lock alone if the forking thread holds it, as that thread lets go
-        self._waiters.clear()  # Their threads aren't here
-        if not self._is_owned():
-            self._lock._at_fork_reinit()
+    def _reset_after_fork(self):
+        # Fix lock state after a fork, in the child process. Behavior differs according to what thread is interacting
+        # with the lock: the one that forked or another one created later.
+        resetting = fork_safety.resetting
+        try:
+            resetting.acquire()
+            if self._forks != fork_safety.forks:
+                # Any synchronous/blocking waiters are necessarily on other threads: they were waiting, which means they
+                # couldn't've called fork (unless you're forking in a signal handler during a resumable blocking wait,
+                # in which case god help you but please stay far away from me), which means their threads no longer
+                # exist in the child.
+                self._waiters.clear()
+
+                # Nasty bullshit: RLocks know their owner, but only surface it in repr. We need to know the owner, so we can
+                # distinguish between "a forked child process that held a lock at the moment of fork" and "a new thread started
+                # in a forked child process that wants to use a fork-tainted lock". _is_owned() lies after fork because glibc
+                # can report nonexistent thread IDs after a fork.
+                # TODO fix: if a thread created in the child reuses a vanished thread's ident and then forks again, an instance
+                #   that wasn't interacted with in between will be wrongly kept in that grandchild.
+                if f" owner={fork_safety.forked_by} " not in repr(self._lock):
+                    self._lock._at_fork_reinit()
+                self._forks = fork_safety.forks
+        finally:
+            try:
+                resetting.release()
+            except RuntimeError:
+                pass
 
 
-class _ConditionForkSafety(ForkSafeInstanceTracker):
-    def after_fork_in_child(self):
-        for condition in self:  # A WeakSet iterates a copy of itself
-            condition._at_fork_reinit()
+@final
+class Unlocked:
+    """
+    The lock of every thread-unsafe StateTracker, as ConditionProtected is of the rest, and what
+    ForkSafeInstanceTracker.register_fork_safety() returns with no fork to handle: holding nothing, so one serves all.
+    Its methods are builtins, which, unlike functions, don't bind as methods: calling them runs no Python frame.
+    """
+
+    __slots__ = ()
+
+    acquire_value = release = __enter__ = bool  # Takes no arguments, returning False
+    __exit__ = "".format  # Takes with-statements' arguments, returning "": falsy, so exceptions propagate
+    __callback__ = bool  # So that unregistering it, as r.__callback__(r), does nothing: see fork_safety
 
 
-# Every ConditionProtected. Made, so its fork handler registered, as this module is imported: before this package's
-# others (in its _fork_safety modules), which so find every condition reset
-_conditions = _ConditionForkSafety()
+UNLOCKED = Unlocked()
 
 
 @final
@@ -180,7 +233,7 @@ class BlockingChecker:
         weakened = []
         for environment in environments:
             if isinstance(environment, (asyncio.AbstractEventLoop, Thread)):
-                weakened.append(ref(environment))
+                weakened.append(ReferenceType(environment))
             elif isinstance(environment, BlockingSentinel):
                 weakened.append(environment)
             else:
@@ -197,14 +250,14 @@ class BlockingChecker:
 
     def add(self, environment: asyncio.AbstractEventLoop | Thread | BlockingSentinel):
         # Dropping what's gone, as a SingletonEventLoopExecutor's checker gets a thread for every executor it makes
-        kept = [env for env in self._environments if not isinstance(env, ref) or env() is not None]
+        kept = [env for env in self._environments if not isinstance(env, ReferenceType) or env() is not None]
         self._environments = (*kept, *BlockingChecker._weakened((environment,)))
 
     def check(self, subject):
         thread, loop, culprit = current_thread(), asyncio._get_running_loop(), None
         try:
             for environment in self._environments:
-                if isinstance(environment, ref):  # A thread or loop, or None once it's gone
+                if isinstance(environment, ReferenceType):  # A thread or loop, or None once it's gone
                     if (culprit := environment()) is thread or (loop is not None and culprit is loop):
                         raise WouldBlock(subject, culprit)
                 elif environment is BlockingSentinel.BlockingNotAllowed or loop is not None or TrioRuntime.in_task():

@@ -19,7 +19,8 @@ import pytest
 import trio
 
 from async_anywhere.exceptions import WouldBlock
-from async_anywhere.futures import AwaitableFuture, UncancellableAwaitableFuture, _fork_safety
+from async_anywhere._util import fork_safety
+from async_anywhere.futures import AwaitableFuture, UncancellableAwaitableFuture
 from tests.test_executors.utils import forked
 
 
@@ -577,10 +578,47 @@ def test_cancelling_from_several_threads_at_once_notifies_once(scale):
         assert future in concurrent.futures.wait([future], timeout=0).done  # Notified, which it counts as done
 
 
-# Forking: see _fork_safety
+# Forking: see async_anywhere._util.fork_safety
 
 
 FORKS = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+
+
+def registered(future: AwaitableFuture) -> bool:
+    """Whether fork_safety tracks the future: in the tracker whose discard() its weak reference to it calls back."""
+    registration = future._fork_registration
+    return registration in registration.__callback__.__self__
+
+
+@FORKS
+def test_futures_are_let_go_of_as_they_finish_or_die():
+    finished, dies = AwaitableFuture(), AwaitableFuture()
+    assert registered(finished) and registered(dies)
+    finished.set_result(None)
+    assert not registered(finished)
+    registration = dies._fork_registration
+    registry = registration.__callback__.__self__  # Before it dies: a weak reference drops its callback as it calls it
+    del dies
+    gc.collect()
+    assert registration() is None and registration not in registry
+
+
+@FORKS
+def test_futures_made_on_threads_whose_native_ids_differ_mod_8_are_registered_apart():
+    made = {}  # Each set to the native ids, of threads alive at once, whose futures it holds
+
+    def make():
+        future = AwaitableFuture()
+        made.setdefault(id(future._fork_registration.__callback__.__self__), set()).add(threading.get_native_id() & 7)
+        barrier.wait(2)  # Alive at once, so with distinct native ids
+
+    barrier = threading.Barrier(8)
+    threads = [threading.Thread(target=make) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(2)
+    assert all(len(ids) == 1 for ids in made.values())  # Threads whose ids differ in their last 3 bits never share one
 
 
 @FORKS
@@ -603,7 +641,7 @@ def test_a_forked_process_cancels_only_the_pending_futures_asked_to_running_only
     for future in pending, running, uncancellable, kept:
         future.set_result(None)
     assert ran == [("dropped", pending), ("kept", pending), ("dropped", kept), ("kept", kept)]  # Each once, here
-    assert not any(future in _fork_safety.futures for future in (pending, kept))  # Let go of, once finished
+    assert not any(registered(future) for future in (pending, kept))  # Let go of, once finished
 
 
 @FORKS
@@ -652,7 +690,7 @@ def test_futures_left_pending_in_a_forked_process_are_readied_again_in_processes
     future, ran = AwaitableFuture(), []
     with forked() as f:
         if f.child:
-            assert future in _fork_safety.futures  # Still pending here, so still registered
+            assert registered(future)  # Still pending here, so still registered
             future.add_done_callback(lambda _: ran.append("child's"))  # Not to run in the grandchild
             with forked() as grandchild:
                 if grandchild.child:
@@ -670,13 +708,40 @@ def test_a_forked_process_lets_go_of_futures_that_had_finished_as_it_forked():
     future._transition(
         future._Succeeded, "finished"
     )  # As set_result() does, before it runs callbacks and unregisters it
-    assert future in _fork_safety.futures
+    assert registered(future)
     with forked() as f:
         if f.child:
-            assert future not in _fork_safety.futures and future.result(0) == "finished"
-    assert future in _fork_safety.futures  # Here, until the thread finishing it unregisters it
+            assert not registered(future) and future.result(0) == "finished"
+    assert registered(future)  # Here, until the thread finishing it unregisters it
     future._invoke_callbacks()
-    assert future not in _fork_safety.futures
+    assert not registered(future)
+
+
+@FORKS
+def test_a_forked_process_waits_for_and_adds_callbacks_to_futures_whose_conditions_other_threads_held():
+    waited, called = AwaitableFuture(), AwaitableFuture()
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with waited._condition, called._condition:  # As finishing them would, as the process forks
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(2)
+    with forked() as f:
+        if f.child:
+            assert waited._condition._forks != fork_safety.forks  # Not reset until first used
+            # Its condition's acquire(), as concurrent.futures.wait() takes every future's at once
+            assert len(concurrent.futures.wait([waited], timeout=0).not_done) == 1
+            ran = []
+            called.add_done_callback(ran.append)  # Its condition taken without a with-statement
+            called.set_result(None)
+            assert ran == [called]
+        else:
+            release.set()
+    holder.join(2)
 
 
 # Transforming results

@@ -20,6 +20,7 @@ from typing import Generic, TypeVar, Union
 import anyio
 import pytest
 
+from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
 from async_anywhere.executors import EventLoopExecutor
 from async_anywhere.futures import AwaitableFuture, UncancellableAwaitableFuture
 
@@ -242,6 +243,16 @@ class running(Generic[W]):
             await self.worker.shutdown(wait=False, cancel_futures=True)
         await anyio.to_thread.run_sync(self.worker._thread.join, 5)
         assert not self.worker._thread.is_alive()
+
+
+def tracked[T](kind: type[T]) -> set[T]:
+    """The instances of kind that async_anywhere._util.fork_safety tracks."""
+    return {
+        instance
+        for tracker in ForkSafeInstanceTracker.instances
+        for registration in list(tracker)  # A copy, as other threads' objects come and go
+        if isinstance(instance := registration(), kind)
+    }
 
 
 class forked:

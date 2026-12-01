@@ -3,17 +3,21 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 from concurrent.futures._base import CANCELLED_AND_NOTIFIED, FINISHED, PENDING, RUNNING
+from functools import partial
 from math import isinf
 from threading import Thread
 from time import monotonic
 from typing import Any, Awaitable, Callable, Self, Collection, Iterable, Final, Literal
 
 from async_anywhere._util import BlockingChecker, BlockingSentinel, futures_logger
+from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
 from async_anywhere._util.trio import TrioRuntime
-from async_anywhere.futures import _fork_safety
 from async_anywhere.futures._asyncio import AsyncioAwaitableFuture
 from async_anywhere.futures._trio import TrioAwaitableFuture
 from async_anywhere.state_tracker import State, StateTracker
+
+# Aliased, as every future registers and unregisters: saving each a lookup through the class
+_register_fork_safety = ForkSafeInstanceTracker.register_fork_safety
 
 
 class _DoneCallbackToken:
@@ -88,7 +92,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
     _Running: Final[State] = State(sources=_Pending)
     _Cancelled: Final[State] = State(
         sources=(_Pending, _Running)
-    )  # From Running only in a forked process: see _fork_safety
+    )  # From Running only in a forked process: see _after_fork_in_child()
     _Succeeded: Final[State] = State(sources=(_Pending, _Running))  # Its transition's data is the result
     _Failed: Final[State] = State(sources=(_Pending, _Running))  # Its transition's data is the exception
 
@@ -104,6 +108,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         "_exception_tb",  # See set_exception()
         "_done_callbacks",
         "_waiters",
+        "_fork_registration",  # A weak reference to it, tracked by fork_safety until it has finished
     )
 
     def __init__(
@@ -190,7 +195,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         # Mutated only by code in concurrent.futures.wait() and .as_completed(). Contains opaque objects installed and
         # removed by those methods.
         self._waiters = []
-        _fork_safety.futures.ensure_registered(self)  # Until it has finished
+        self._fork_registration = _register_fork_safety(self)  # Until it has finished
 
     @classmethod
     def completed_future(cls, val: T | None = None) -> AwaitableFuture[T]:
@@ -359,8 +364,8 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         return self.cancelled()
 
     def _cancel(self, even_running: bool = False) -> bool:
-        # Running can become Cancelled, but only the fork handler wants that (see _fork_safety): so cancel() rechecks
-        # under _condition, reentrant, as _transition() takes it too. Callbacks run without it.
+        # Running can become Cancelled, but only the fork handler wants that (see _after_fork_in_child()): so cancel()
+        # rechecks under _condition, reentrant, as _transition() takes it too. Callbacks run without it.
         with self._condition:
             # It started, finished, or was cancelled, meanwhile
             if not (even_running or self.state is self._Pending) or not self._try_transition(self._Cancelled):
@@ -513,10 +518,16 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
             the future's scheduled callbacks.
         """
         token = _ForkAllowedDoneCallbackToken() if run_in_forked_child else _DoneCallbackToken()
-        with self._condition:
-            if not self.state.terminal:
-                self._done_callbacks[token] = fn
-                return token
+        if not self._last_transition[1].terminal:  # Lock-free: a finished future stays finished, so fn runs below
+            # Each await of a pending future runs this, so not a with-statement: see ConditionProtected
+            condition = self._condition
+            condition.acquire_value()
+            try:
+                if not self.state.terminal:
+                    self._done_callbacks[token] = fn
+                    return token
+            finally:
+                condition.release()
         try:
             fn(self)
         except Exception:
@@ -569,8 +580,9 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
     # superclass's code, it's a useful belt-and-suspenders way to intercept any stdlib/other code that wants to call
     # _private methods on concurrent Futures (see also: AwaitableFuture._state).
     def _invoke_callbacks(self):
-        # Not under _condition, so that a fork never leaves the copy of a pending future's held: see _fork_safety
-        _fork_safety.futures.ensure_unregistered(self)
+        # Not under _condition, so that a fork never leaves the copy of a pending future's held: see fork_safety
+        registration = self._fork_registration
+        registration.__callback__(registration)  # Its tracker's discard()
         callbacks, self._done_callbacks = self._done_callbacks, {}
         for fn in callbacks.values():
             try:
@@ -579,11 +591,16 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
                 futures_logger().exception("exception calling callback for %r", self)
 
     def _after_fork_in_child(self):
-        # See _fork_safety: the threads that waited in concurrent.futures.wait() aren't here. Its condition resets itself
+        # See fork_safety: the threads that waited in concurrent.futures.wait() aren't here. Its condition resets itself
         self._waiters.clear()
         callbacks = [k for k in self._done_callbacks.keys() if not isinstance(k, _ForkAllowedDoneCallbackToken)]
         for tok in callbacks:
             del self._done_callbacks[tok]
+        if self.done():  # Finished on a thread that isn't here, which was yet to unregister it
+            return None
+        if self._cancel_pending_in_forked_child:  # Once every tracked object has reset: see register_fork_safety()
+            return partial(self._cancel, even_running=True)
+        return bool  # Pending still, so tracked still, for processes forked from this one
 
     def set_result(self, result: T):
         """
@@ -809,7 +826,7 @@ class UncancellableAwaitableFuture[T](AwaitableFuture[T]):
             True if this future was cancelled in a forked subprocess via the ``cancel_pending_in_forked_child``
             constructor parameter. False otherwise.
         """
-        return self.cancelled()  # Only _fork_safety cancels these, via _cancel()
+        return self.cancelled()  # Only the fork handler cancels these, via _cancel(): see _after_fork_in_child()
 
 
 __all__ = ["AwaitableFuture", "UncancellableAwaitableFuture"]

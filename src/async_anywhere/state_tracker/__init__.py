@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import inspect
-import threading
 from abc import ABC, ABCMeta
 from collections import defaultdict
-from contextlib import nullcontext
 from typing import Any, ClassVar, Collection, Iterable, Self, TypeAlias, Union, final, Literal
 
 import attr
 
-from async_anywhere._util import ConditionProtected
+from async_anywhere._util import UNLOCKED, ConditionProtected
 from async_anywhere.exceptions import StateTrackerError
 
 # NB: in this instance, we mean "the literal class object for the typing.Self type", not "the type of the invocant".
@@ -23,8 +21,7 @@ def _structural_invariant(cls: type, cond: Any, msg: str):
 
 
 # This lock orchestrates the extremely rare conflict risk of importing modules/declaring subclasses in parallel:
-_binding_lock = threading.Lock()
-_UNLOCKED = nullcontext()  # Every thread-unsafe StateTracker's lock: it holds nothing, so one is enough
+_binding_lock = ConditionProtected(None)  # Not a Lock: resets itself in a process forked as a thread held it
 
 
 @attr.define(frozen=True, eq=False, repr=False, str=False, hash=False, init=False)
@@ -294,7 +291,7 @@ class StateTracker(ABC, metaclass=_StateTrackerMeta):
                 :py:func:`os.fork`, though some care is required. See :ref:`state_tracker_fork_safety`.
         """
         self._last_transition = self._initial_transition
-        self._condition = ConditionProtected(None) if thread_safe else _UNLOCKED
+        self._condition = ConditionProtected(None) if thread_safe else UNLOCKED
 
     @final
     @property
@@ -459,13 +456,18 @@ class StateTracker(ABC, metaclass=_StateTrackerMeta):
         Returns:
             The prior state of the invocant before it was transitioned to ``target``.
         """
-        with self._condition:
+        # Every future's completion runs this, so not a with-statement: see ConditionProtected
+        condition = self._condition
+        condition.acquire_value()
+        try:
             old_state = self._last_transition[1]
             if target not in old_state._destinations:
                 raise StateTrackerError(self, "Could not transition to state", self._check_state(target))
             self._last_transition = (old_state, target, data)
             # TODO fork unsafety is between these lines
             self._after_state_change(old_state, target, data)
+        finally:
+            condition.release()
         return old_state
 
     @final

@@ -16,7 +16,7 @@ from datetime import timedelta
 
 import pytest
 
-from async_anywhere.executors import EventLoopExecutor, _fork_safety
+from async_anywhere.executors import EventLoopExecutor
 from async_anywhere.executors._job import _ExecutorJob
 from async_anywhere.exceptions import CleanStop, EventLoopExecutorStopped, JobCancelledByExecutorShutdown, WouldBlock
 from async_anywhere.futures import AwaitableFuture
@@ -31,6 +31,7 @@ from tests.test_executors.utils import (
     running,
     settled,
     stop_begun,
+    tracked,
 )
 
 # Expiry
@@ -686,12 +687,12 @@ def test_an_executor_interrupted_as_its_made_is_stopped_once_it_has_started():
                 time.sleep(0.1)
             return super().run_until_complete(future)
 
-    before = set(_fork_safety.executors)
+    before = tracked(EventLoopExecutor)
     with pytest.raises((KeyboardInterrupt, RuntimeError)) as raised:
         EventLoopExecutor(loop_factory=InterruptsItsMaker, logger=logging.getLogger(name))
     # Or as RuntimeError's context, if it landed as a wait let go of its lock: see async_anywhere._util.ConditionProtected.__enter__()
     assert KeyboardInterrupt in (type(raised.value), type(raised.value.__context__))
-    [worker] = set(_fork_safety.executors) - before
+    [worker] = tracked(EventLoopExecutor) - before
     assert type(worker.wait_for_state(worker.Shutdown).result(2)) is CleanStop  # Rather than left running unreachable
 
 

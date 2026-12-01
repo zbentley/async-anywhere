@@ -36,7 +36,7 @@ class AsyncioAwaitableFuture[T](asyncio.Future[T]):
                 finished = source.done()
                 if not finished:
                     # Equal to the one __init__() added: same self and function. Gone already in a forked process, whose
-                    # fork handler dropped it: see _fork_safety
+                    # fork handler dropped it: see AwaitableFuture._after_fork_in_child()
                     source.remove_done_callback(self._deliver)
             if finished:
                 # As _deliver() would have, or will: unless a callback added before it kept it from running (raising a

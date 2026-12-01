@@ -14,10 +14,10 @@ from weakref import WeakSet
 import pytest
 from _pytest.threadexception import ThreadExceptionMeta, thread_exceptions as thread_exceptions_key
 
-from async_anywhere.executors import _fork_safety
-from async_anywhere.executors.singleton import SingletonEventLoopExecutor
+from async_anywhere.executors import EventLoopExecutor
 
 pytest.register_assert_rewrite("tests.test_executors.utils")  # Before test modules import it
+from tests.test_executors.utils import tracked  # noqa: E402
 
 if sys.platform == "win32":
     uvloop = None  # No Windows build: see pyproject.toml
@@ -102,12 +102,10 @@ def strict_teardown(request, caplog):
     error (unless it's marked logs_asyncio_errors). Collects garbage first, so that finalizers' warnings and asyncio's
     reports of what was never retrieved land on this test. pytest itself fails the test for exceptions threads raised
     that the test didn't drain (see thread_exceptions), and for warnings, which filterwarnings makes errors."""
-    before = WeakSet(_fork_safety.executors)
+    before = WeakSet(tracked(EventLoopExecutor))
     yield
     problems = []
-    for worker in set(_fork_safety.executors) - set(before):
-        if isinstance(worker, SingletonEventLoopExecutor):
-            continue  # Its workers are among these
+    for worker in tracked(EventLoopExecutor) - set(before):
         if worker.state is not worker.Shutdown:
             problems.append(f"{worker!r} was left running")
             with suppress(BaseException):

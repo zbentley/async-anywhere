@@ -9,10 +9,12 @@ import sys
 import threading
 import time
 import weakref
+from types import SimpleNamespace
 
 import pytest
 
-from async_anywhere._util import BlockingChecker, BlockingSentinel, ConditionProtected
+from async_anywhere._util import BlockingChecker, BlockingSentinel, ConditionProtected, fork_safety
+from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
 from async_anywhere.exceptions import WouldBlock
 from tests.test_executors.utils import forked
 
@@ -38,7 +40,8 @@ def interrupting(method):
 
 def test_entering_lets_go_of_a_lock_taken_as_a_signal_handler_raises():
     protected = ConditionProtected(None)
-    lock, protected.acquire = protected.acquire.__self__, interrupting(protected.acquire)
+    lock = protected._lock
+    protected._lock = SimpleNamespace(acquire=interrupting(lock.acquire), release=lock.release)
     with pytest.raises(KeyboardInterrupt, match="True"), protected:  # So taken
         pass
     assert not locked(lock)
@@ -49,7 +52,8 @@ def test_entering_leaves_alone_a_lock_whose_wait_for_another_thread_is_interrupt
         raise KeyboardInterrupt
 
     protected = ConditionProtected(None)
-    lock, protected.acquire = protected.acquire.__self__, interrupted
+    lock = protected._lock
+    protected._lock = SimpleNamespace(acquire=interrupted, release=lock.release)
     with concurrent.futures.ThreadPoolExecutor(1) as elsewhere:
         elsewhere.submit(lock.acquire).result()
         with pytest.raises(KeyboardInterrupt), protected:
@@ -102,14 +106,14 @@ def test_condition_protected_holds_its_lock_while_entered():
         assert not elsewhere.submit(protected.acquire, blocking=False).result()  # Other threads wait for it
         with protected as reentered:  # But not its own: it's recursive
             assert reentered is value
-    assert not locked(protected.acquire.__self__)
+    assert not locked(protected._lock)
 
 
 def test_condition_protected_releases_its_lock_as_errors_leave():
     protected = ConditionProtected(None)
     with pytest.raises(KeyError), protected:
         raise KeyError
-    assert not locked(protected.acquire.__self__)
+    assert not locked(protected._lock)
 
 
 def test_condition_protected_values_are_replaced_for_later_entries():
@@ -147,7 +151,10 @@ def test_a_forked_process_resets_conditions_other_threads_held_or_waited_on_but_
         if f.child:
             with held as value:  # Rather than waiting for the lock, which a thread that isn't here holds
                 assert value == "held"
-            assert len(waited_on._waiters) == 0  # Its thread isn't here: notify() mustn't count it
+            with waited_on:  # Reset as it's first used here, so as notify() would be
+                assert len(waited_on._waiters) == 0  # Its thread isn't here: notify() mustn't count it
+            with own:  # Reset too, on this thread
+                pass
             assert own._is_owned()  # Still this thread's, so it lets go as usual
             own.release()
             assert not locked(own._lock)
@@ -157,6 +164,202 @@ def test_a_forked_process_resets_conditions_other_threads_held_or_waited_on_but_
         waited_on.notify_all()
     for thread in threads:
         thread.join(2)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_forked_process_resets_each_condition_once_though_threads_race_to_use_it_first():
+    held = ConditionProtected(None)
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with held:
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(2)
+    with forked() as f:
+        if f.child:
+            resetting, waiting, entered = fork_safety.resetting, threading.Semaphore(0), threading.Event()
+
+            def announced():  # What resets take, announcing each wait for it
+                waiting.release()
+                return resetting.acquire()
+
+            fork_safety.resetting = SimpleNamespace(acquire=announced, release=resetting.release)
+
+            def race():
+                with held:
+                    entered.set()
+
+            resetting.acquire()  # So that the racer, finding the condition yet to be reset, waits to reset it
+            racer = threading.Thread(target=race)
+            racer.start()
+            assert waiting.acquire(timeout=2)
+            held.acquire()  # Resetting it first, on this thread
+            resetting.release()
+            assert not entered.wait(0.2)  # Its reset found the condition reset, so it waits for this thread to let go
+            held.release()
+            assert entered.wait(2)
+            racer.join(2)
+    release.set()
+    holder.join(2)
+
+
+# Resets in forked processes find who holds a condition's lock in its repr(), as an RLock gives that nowhere else: see
+# ConditionProtected._reset_after_fork(). An interpreter that changes that repr must fail these, not reset silently
+
+
+@pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="needs os.register_at_fork()")
+def test_a_conditions_lock_names_the_thread_holding_it_in_its_repr():
+    lock, holding, release, holder_ident = ConditionProtected(None)._lock, threading.Event(), threading.Event(), []
+    here = threading.get_ident()
+    assert f" owner={here} " not in repr(lock)  # Free
+    with lock, lock:  # Reentrantly
+        assert f" owner={here} " in repr(lock)
+    assert f" owner={here} " not in repr(lock)
+
+    def hold():
+        with lock:
+            holder_ident.append(threading.get_ident())
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(2)
+    try:
+        assert f" owner={holder_ident[0]} " in repr(lock) and f" owner={here} " not in repr(lock)
+    finally:
+        release.set()
+        holder.join(2)
+    assert f" owner={holder_ident[0]} " not in repr(lock)
+
+
+@pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="needs os.register_at_fork()")
+def test_a_forked_process_finds_its_forking_thread_or_a_vanished_one_named_as_holding_a_lock_in_its_repr():
+    mine, theirs = ConditionProtected(None)._lock, ConditionProtected(None)._lock
+    holding, release, holder_ident = threading.Event(), threading.Event(), []
+
+    def hold():
+        with theirs:
+            holder_ident.append(threading.get_ident())
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(2)
+    with mine:  # Held by this, the forking thread, as the process forks
+        with forked() as f:
+            if f.child:
+                assert fork_safety.forked_by == threading.get_ident()
+                assert f" owner={fork_safety.forked_by} " in repr(mine)
+                assert f" owner={holder_ident[0]} " in repr(theirs)  # A thread that isn't here
+                assert f" owner={fork_safety.forked_by} " not in repr(theirs)
+    release.set()
+    holder.join(2)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_forked_process_leaves_a_condition_to_its_forking_thread_though_another_thread_uses_it_first():
+    condition, entered = ConditionProtected(None), threading.Event()
+
+    def enter():
+        with condition:
+            entered.set()
+
+    with condition:  # Held by this, the forking thread, as the process forks
+        with forked() as f:
+            if f.child:
+                thread = threading.Thread(target=enter)
+                thread.start()
+                assert not entered.wait(0.2)  # Waiting for this thread, rather than resetting the lock under it
+                condition.release()
+                assert entered.wait(2)
+                thread.join(2)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_forked_process_resets_a_condition_a_vanished_thread_held_though_a_thread_made_there_shares_its_ident():
+    held, holding, release, entered = ConditionProtected(None), threading.Event(), threading.Event(), threading.Event()
+
+    def hold():
+        with held:  # As the process forks
+            holding.set()
+            release.wait(10)
+
+    def enter():
+        with held:  # Rather than waiting for the lock, which a thread that isn't here holds
+            entered.set()
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(2)
+    with forked() as f:
+        if f.child:
+            # As _is_owned() says on a thread given the holder's ident: glibc reuses vanished threads' stacks, and so
+            # their idents, for threads made in a forked process
+            held._is_owned = lambda: True
+            thread = threading.Thread(target=enter)
+            thread.start()
+            assert entered.wait(2)
+            thread.join(2)
+    release.set()
+    holder.join(2)
+
+
+def tracks(registration: weakref.ref) -> bool:
+    """Whether fork_safety tracks what registration refers to: in the tracker whose discard() it calls back."""
+    return registration in registration.__callback__.__self__
+
+
+class Tracked:
+    """Registered with fork_safety, its _after_fork_in_child() logging its name and returning what after(self) does."""
+
+    def __init__(self, log: list, name: str, after):
+        self.log, self.name, self.after = log, name, after
+        self.registration = ForkSafeInstanceTracker.register_fork_safety(self)
+
+    def _after_fork_in_child(self):
+        self.log.append(self.name)
+        return self.after(self)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_forked_process_lets_go_of_what_resets_falsy_and_runs_what_the_rest_return_once_all_have_reset():
+    log = []
+    gone = Tracked(log, "gone", lambda _: None)
+    stays = Tracked(log, "stays", lambda _: bool)
+    runs = Tracked(log, "runs", lambda _: lambda: log.append(len(log)))  # Logging how many had reset as it ran
+    assert all(tracks(tracked.registration) for tracked in (gone, stays, runs))
+    with forked() as f:
+        if f.child:
+            assert sorted(log[:3]) == ["gone", "runs", "stays"] and log[3:] == [3]  # Run once each had reset
+            assert not tracks(gone.registration) and tracks(stays.registration) and tracks(runs.registration)
+            del log[:]
+            with forked() as g:  # Forked from it, resetting what it tracks still
+                if g.child:
+                    assert sorted(log[:2]) == ["runs", "stays"] and log[2:] == [2]
+    assert all(tracks(tracked.registration) for tracked in (gone, stays, runs)) and len(log) == 0  # Here, as they were
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_forked_process_resets_every_tracked_object_though_resets_free_others_as_they_go():
+    log = []
+    # Each holder frees what it holds, if it resets first: tracked by the same tracker, as made on this thread
+    holders = [Tracked(log, "holder", lambda self: setattr(self, "held", None) or bool) for _ in range(100)]
+    for holder in holders:
+        holder.held = Tracked([], "held", lambda _: bool)
+        assert holder.held.registration.__callback__ is holder.registration.__callback__
+    held = [weakref.ref(holder.held) for holder in holders]
+    with forked() as f:
+        if f.child:
+            assert log == ["holder"] * 100  # Every one, though their tracker shrank as they reset
+            assert all(registration() is None for registration in held)
+            assert all(tracks(holder.registration) for holder in holders)
+    assert all(registration() is not None for registration in held)
 
 
 def test_blocking_checkers_and_their_copies_dont_share_later_adds():

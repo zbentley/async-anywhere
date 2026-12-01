@@ -17,10 +17,10 @@ import weakref
 import pytest
 
 from async_anywhere.exceptions import CleanStop, EventLoopExecutorStopped, WouldBlock
-from async_anywhere.executors import EventLoopExecutor, _fork_safety
+from async_anywhere.executors import EventLoopExecutor
 from async_anywhere.executors.singleton import SingletonEventLoopExecutor
 from async_anywhere.futures import AwaitableFuture
-from tests.test_executors.utils import forked
+from tests.test_executors.utils import forked, tracked
 
 
 @contextlib.contextmanager
@@ -245,10 +245,10 @@ def test_an_executor_whose_get_was_interrupted_as_it_was_made_runs_nothing():
         first.submit(work).result(5)  # Its main has started, which it won't once stopping
         first.shutdown(wait=False)  # Its main cleaning up until released
         first.wait_for_state(first.Stopping).result(5)
-        before = set(_fork_safety.executors)
+        before = tracked(EventLoopExecutor)
         with pytest.raises(KeyboardInterrupt):
             singleton.get()
-        [interrupted] = set(_fork_safety.executors) - before
+        [interrupted] = tracked(EventLoopExecutor) - before
         third = singleton.get()  # Waiting for first too, as the interrupted one does
         release.set_result(None)
         interrupted.wait_for_state(interrupted.Shutdown).result(5)

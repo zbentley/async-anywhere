@@ -15,6 +15,7 @@ from attrs import define, field
 from sniffio import current_async_library_cvar
 
 from async_anywhere._util import BlockingChecker, BlockingSentinel, ConditionProtected, Toggleable
+from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
 from async_anywhere.exceptions import (
     CleanStop,
     EventLoopExecutorBroken,
@@ -22,7 +23,6 @@ from async_anywhere.exceptions import (
     EventLoopExecutorStopped,
     EventLoopExecutorForked,
 )
-from async_anywhere.executors import _fork_safety
 from async_anywhere.executors._job import _ExecutorJob
 from async_anywhere.executors._timer import Timer
 from async_anywhere.futures import AwaitableFuture, UncancellableAwaitableFuture
@@ -272,7 +272,7 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             expiry=Timer(loop=loop, callback=lambda: self._clean_stop("expired") and self._interrupt(True)),
             cancellation_forwarder=self._forward_cancellations,
         )
-        _fork_safety.executors.ensure_registered(self)
+        ForkSafeInstanceTracker.register_fork_safety(self)
         try:
             thread.start()
             self._runner.result()  # Wait for the captive thread to signal that it's ready and running the event loop
@@ -374,7 +374,9 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             context.run(current_async_library_cvar.set, None)
 
         try:
-            with self._condition as jobs:
+            condition = self._condition  # Not a with-statement, on this hot path: see ConditionProtected
+            jobs = condition.acquire_value()
+            try:
                 # TODO can we easily do this opportunistically outside the lock? Is that worth it since its error is a
                 #   misuse condition anyway?
                 if self.state is not self.Running:
@@ -383,6 +385,8 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
 
                 # Accepted for good: from now on the job runs, or is interrupted, but submit() won't raise for it
                 jobs.add(future)
+            finally:
+                condition.release()
 
             # Unlocked: asyncio's self-pipe send() drops the GIL, so holding the lock across it stalls a loop that takes it
             if self.is_current_executor():
@@ -700,17 +704,23 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
 
         When fork occurs, this method ensures the following is true in the child process for every EventLoopExecutor
         that existed when fork(2) occurred:
-        - The executor's lock is reset (in case another thread was using it: dispatching a @bridge call, say, at the
-          moment of fork(2)), as its pending AwaitableFutures' conditions are, by ConditionProtected's own fork handler,
-          which runs first (see async_anywhere._util).
+        - The executor's lock resets itself as it's first used (in case another thread was using it: dispatching a
+          @bridge call, say, at the moment of fork(2)), as its pending AwaitableFutures' conditions do (see
+          async_anywhere._util.ConditionProtected).
         - The executor is Shutdown, going through Stopping if it hadn't stopped, with a EventLoopExecutorForked as why, unless it had
           shut down already. Its calls' futures fail with it, and its state futures resolve: neither are cancelled by the
           fork, but their callbacks don't run here, unless added with run_in_forked_child=True.
         """
-        forked = EventLoopExecutorForked()
-        self._try_transition(self.Stopping, forked)  # Unless it had stopped
-        if self._try_transition(self.Shutdown, forked):  # Unless it had shut down
-            self._finalize()
+        if self.state is self.Shutdown:  # Let go of: see ForkSafeInstanceTracker.register_fork_safety()
+            return None
+
+        def shut_down():  # Once every tracked object has reset: see ForkSafeInstanceTracker.register_fork_safety()
+            forked = EventLoopExecutorForked()
+            self._try_transition(self.Stopping, forked)  # Unless it had stopped
+            if self._try_transition(self.Shutdown, forked):  # Unless it had shut down
+                self._finalize()
+
+        return shut_down
 
     def _finalize(self):
         # Wait for any jobs that were being submitted at the moment of shutdown to finish being submitted. Because
@@ -870,9 +880,14 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
                 future.set_result(result)
         finally:  # Once the future is resolved: a drain's interrupt below may cancel the main task awaiting this call
             future.finish()
-            with self._condition as jobs:
+            # Not a with-statement, on this hot path: see ConditionProtected.acquire_value()
+            condition = self._condition
+            jobs = condition.acquire_value()
+            try:
                 jobs.discard(future)
                 idle, stopping = len(jobs) == 0, self.state is not self.Running
+            finally:
+                condition.release()
             # A drain (a stop that leaves calls in flight to finish) cancels the main task only once the last has
             # ended: here. Nothing else would, unless the main task ended of its own accord, or a later shutdown()
             # interrupted.

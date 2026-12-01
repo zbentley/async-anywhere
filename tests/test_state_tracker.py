@@ -17,7 +17,7 @@ import pytest
 from async_anywhere._util import ConditionProtected
 from async_anywhere.exceptions import StateTrackerError
 from async_anywhere.futures import AwaitableFuture
-from async_anywhere.state_tracker import StateTracker, State
+from async_anywhere.state_tracker import StateTracker, State, _binding_lock
 from async_anywhere.state_tracker.waitable import WaitableStateTracker
 from tests.test_executors.utils import forked
 
@@ -425,6 +425,29 @@ async def test_wait_for_state_across_threads():
     with anyio.fail_after(5):
         assert await future == "data"
     thread.join()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
+def test_a_forked_process_declares_trackers_though_a_thread_that_isnt_there_was_declaring_one():
+    holding, release = threading.Event(), threading.Event()
+
+    def hold():
+        with _binding_lock:  # As declaring a tracker would, as the process forks
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(2)
+    with forked() as f:
+        if f.child:
+
+            class Declared(StateTracker):  # Rather than waiting for the lock, which a thread that isn't here holds
+                A = State(initial=True)
+
+            assert Declared().state is Declared.A
+    release.set()
+    holder.join(2)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")

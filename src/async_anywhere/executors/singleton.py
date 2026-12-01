@@ -6,9 +6,9 @@ from inspect import iscoroutinefunction
 from typing import Any, Callable, Coroutine, final
 from concurrent.futures import Executor
 from async_anywhere._util import BlockingChecker, ConditionProtected
+from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
 from async_anywhere.exceptions import EventLoopExecutorStopped
 from async_anywhere.executors import EventLoopExecutor
-from async_anywhere.executors._fork_safety import executors
 from async_anywhere.futures import AwaitableFuture, UncancellableAwaitableFuture
 from async_anywhere.misc import wait_forever
 
@@ -99,13 +99,14 @@ class SingletonEventLoopExecutor(Executor):
         self._wrapped_executor: ConditionProtected[None | EventLoopExecutor] = ConditionProtected(None)
         # Shared by its executors, each adding its own thread: waits for their futures raise WouldBlock on any of them
         self._blocking_checker = BlockingChecker()
-        executors.ensure_registered(self)
+        ForkSafeInstanceTracker.register_fork_safety(self)
         if not lazy:
             self.get()
 
     def _after_fork_in_child(self):
         # No executor, as its own has shut down here. Its lock, which a thread that isn't here may hold, resets itself
         self._wrapped_executor.replace_value(None)
+        return bool  # Tracked still, so that processes forked from this one reset it too: see register_fork_safety()
 
     def get(self) -> EventLoopExecutor:
         """Retrieves the stored :py:class:`EventLoopExecutor` instance.
@@ -130,7 +131,6 @@ class SingletonEventLoopExecutor(Executor):
                 if executor.state is EventLoopExecutor.Running:
                     return executor
                 executor.shutdown(wait=False, cancel_futures=self._cancel_futures_on_stopping_executors)
-            executors.ensure_registered(self)  # Again, in a forked process, whose fork handler let go of it
             stored, main, previous = self._wrapped_executor, self._main, None if executor is None else executor._thread
 
             async def gated(new: EventLoopExecutor):  # Its main: run on its loop before anything else

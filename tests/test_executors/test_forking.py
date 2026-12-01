@@ -1,5 +1,6 @@
-"""EventLoopExecutors in processes forked from their own: see _fork_safety. These tests are synchronous, as a process
-forked from a running event loop's thread carries a copy of it that asyncio no longer counts as running."""
+"""EventLoopExecutors in processes forked from their own: see async_anywhere._util.fork_safety. These tests are
+synchronous, as a process forked from a running event loop's thread carries a copy of it that asyncio no longer counts as
+running."""
 
 from __future__ import annotations
 
@@ -13,10 +14,10 @@ import time
 
 import pytest
 
-from async_anywhere.executors import _fork_safety
+from async_anywhere.executors import EventLoopExecutor
 from async_anywhere.exceptions import CleanStop, EventLoopExecutorForked, EventLoopExecutorStopped
 from async_anywhere.futures import AwaitableFuture
-from tests.test_executors.utils import Works, bridge, forked, reason, running, stop_begun
+from tests.test_executors.utils import Works, bridge, forked, reason, running, stop_begun, tracked
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork()")
 
@@ -82,7 +83,8 @@ def test_a_forked_process_cant_use_its_copies_of_executors_nor_wait_for_them():
                 finished.bridge(asyncio.sleep)(0)
             assert type(finished.shutdown(wait=False).result(1)) is CleanStop
             assert getattr(worker, "cleaned_up_in", None) != pid  # Cleanup meant for the parent, not run here
-            assert len(_fork_safety.executors) == 0  # Nothing in this process need revisit them
+            # Let go of by the next fork, being shut down: nothing in this process need revisit them
+            assert all(executor._after_fork_in_child() is None for executor in tracked(EventLoopExecutor))
         else:
             release.set_result(None)
     holder.join()
