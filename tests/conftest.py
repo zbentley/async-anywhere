@@ -3,6 +3,7 @@ gets: see strict_teardown()."""
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import logging
 import os
@@ -17,12 +18,34 @@ from _pytest.threadexception import ThreadExceptionMeta, thread_exceptions as th
 from async_anywhere.executors import EventLoopExecutor
 
 pytest.register_assert_rewrite("tests.test_executors.utils")  # Before test modules import it
-from tests.test_executors.utils import tracked  # noqa: E402
+from tests.test_executors.utils import LoggerWatcher, tracked  # noqa: E402
 
 if sys.platform == "win32":
     uvloop = None  # No Windows build: see pyproject.toml
 else:
     import uvloop
+
+
+class LogsErrors:
+    # Custom loop mixin that has better error capturing to work around https://github.com/agronholm/anyio/issues/1534
+    # TODO remove this once that issue is fixed.
+
+    def call_exception_handler(self, context):
+        if self.get_exception_handler() is not None:
+            self.default_exception_handler(context)
+        super().call_exception_handler(context)
+
+
+class AsyncioLoop(LogsErrors, asyncio.EventLoop):
+    # TODO remove after https://github.com/agronholm/anyio/issues/1534 fixed
+    pass
+
+
+if uvloop is not None:
+
+    class UvloopLoop(LogsErrors, uvloop.Loop):
+        # TODO remove after https://github.com/agronholm/anyio/issues/1534 fixed
+        pass
 
 
 def pytest_addoption(parser):
@@ -48,17 +71,30 @@ def pytest_configure(config):
         os.environ["PYTHONASYNCIODEBUG"] = "1"  # Read by each loop as it's made, as asyncio.new_event_loop() makes them
 
 
+def pytest_xdist_auto_num_workers(config):
+    # Run 8 parallel workers by default. Even if we only have one or two cores this will still bring a speedup, since
+    # the tests don't do much CPU contention and are primarily occupied with structured waiting/wakeups. If that proves
+    # wrong and tests end up overloading CI workers and timing out, this can be lowered.
+    return 8
+
+
+def pytest_collection_finish(session):
+    # Freezing what's alive (mostly collection's, and never garbage) so that strict_teardown()'s collections skip it
+    gc.collect()
+    gc.freeze()
+
+
 def pytest_generate_tests(metafunc):
-    # Async tests (which anyio's plugin runs) run on asyncio, with its own loop and with uvloop's, or on the backends
-    # their backends marker names: trio too, for tests written against anyio's API (or trio's) rather than asyncio's
+    # Async tests (which anyio's plugin runs) run on lots of different backends. Set those backends up correctly.
     if "anyio_backend" in metafunc.fixturenames:
+        # TODO simplify after https://github.com/agronholm/anyio/issues/1534 fixed
         backends = {
-            "asyncio": ("asyncio", {}),
+            "asyncio": ("asyncio", {"loop_factory": AsyncioLoop}),
             # A timeout's signal fails a test that hangs, but anyio's trio runner then waits forever for the run to end
             "trio": pytest.param(("trio", {}), marks=pytest.mark.timeout(method="thread")),
         }
         if uvloop is not None:
-            backends["uvloop"] = ("asyncio", {"loop_factory": uvloop.new_event_loop})
+            backends["uvloop"] = ("asyncio", {"loop_factory": UvloopLoop})
         marker = metafunc.definition.get_closest_marker("backends")
         names = [
             name
@@ -113,7 +149,7 @@ def strict_teardown(request, caplog):
         worker._thread.join(2)
         if worker._thread.is_alive():
             problems.append(f"{worker!r}'s thread never finished")
-    gc.collect()
+    gc.collect()  # Else cyclic garbage's reports (never-retrieved tasks, finalizers' warnings) land on a later test
     if not request.node.get_closest_marker("logs_asyncio_errors"):
         problems.extend(
             f"asyncio logged an error in {when}: {record.getMessage()}"
@@ -123,3 +159,16 @@ def strict_teardown(request, caplog):
         )
     if problems:
         pytest.fail("\n".join(problems), pytrace=False)
+
+
+# TODO remove after https://github.com/agronholm/anyio/issues/1534 fixed
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    ran = yield
+    with LoggerWatcher(logging.getLogger("asyncio")) as watcher:
+        gc.collect()  # Again, as pytest lets go of what it held for the test (its logs, say) after strict_teardown()
+    errors = [f"asyncio logged an error late: {r.getMessage()}" for r in watcher.records if r.levelno >= logging.ERROR]
+    if len(errors) > 0 and not item.get_closest_marker("logs_asyncio_errors"):
+        call = pytest.CallInfo.from_call(lambda: pytest.fail("\n".join(errors), pytrace=False), "teardown")
+        item.ihook.pytest_runtest_logreport(report=item.ihook.pytest_runtest_makereport(item=item, call=call))
+    return ran
