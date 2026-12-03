@@ -31,7 +31,7 @@ class LogsErrors:
     # TODO remove this once that issue is fixed.
 
     def call_exception_handler(self, context):
-        if self.get_exception_handler() is not None: 
+        if self.get_exception_handler() is not None:
             self.default_exception_handler(context)
         super().call_exception_handler(context)
 
