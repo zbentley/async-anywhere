@@ -163,7 +163,8 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
     # The main task's task, once it has started, which the constructor waits for: see _main()
     _runner: AwaitableFuture[asyncio.Task] = field(init=False, factory=AwaitableFuture)
 
-    Running: ClassVar[Final[State]] = State(initial=True)
+    _Starting: ClassVar[Final[State]] = State(initial=True)
+    Running: ClassVar[Final[State]] = State(sources=[_Starting])
     """
     Observing executor state:
     
@@ -182,7 +183,7 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
     """
     Stopping: ClassVar[Final[State]] = State(sources=Running)
     """This state is entered once, when :py:meth:`shutdown()` is called or the executor stops for any other reason."""
-    Shutdown: ClassVar[Final[State]] = State(sources=Stopping)
+    Shutdown: ClassVar[Final[State]] = State(sources=[_Starting, Stopping])
     """This state is entered once, after the executor has shut down its event loop and has joined its captive thread."""
 
     def __init__(
@@ -244,11 +245,6 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             raise ValueError(f"idle_timeout must be positive, not {idle_timeout!r}")
         if logger is None:
             logger = logging.getLogger(EventLoopExecutor.__qualname__)
-        loop = loop_factory()
-        if not isinstance(loop, asyncio.AbstractEventLoop):
-            raise TypeError(f"loop_factory must make a new event loop, not {loop!r}")
-        if loop.is_running() or loop.is_closed():
-            raise TypeError(f"loop_factory made a running or closed event loop: {loop!r}")
 
         super().__init__()
         self._condition.replace_value(set())  # Its jobs: see _condition
@@ -259,7 +255,8 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
         # TODO: setting the executor in the context early/eagerly via the context= argument to Thread causes reference
         # loops, GC load, and potentially-immortal stopped executor instances, since thread context objects are not
         # garbage collected when we need them to be.
-        thread = Thread(target=context.run, args=(self._main,), name=logger.name, daemon=True)
+        thread = Thread(target=context.run, args=(self._main, loop_factory), name=logger.name, daemon=True)
+        state = self.wait_for_state(self.Running, self.Stopping, self.Shutdown, return_states=True)
         blocking_checker = BlockingChecker() if _blocking_checker is None else _blocking_checker
         blocking_checker.add(thread)  # Prevent blocking waits on the captive thread
         self.__attrs_init__(
@@ -269,13 +266,16 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             loop=loop,
             thread=thread,
             blocking_checker=blocking_checker,
-            expiry=Timer(loop=loop, callback=lambda: self._clean_stop("expired") and self._interrupt(True)),
+            expiry=Timer(callback=lambda: self._clean_stop("expired") and self._interrupt(True)),
             cancellation_forwarder=self._forward_cancellations,
         )
         ForkSafeInstanceTracker.register_fork_safety(self)
         try:
             thread.start()
-            self._runner.result()  # Wait for the captive thread to signal that it's ready and running the event loop
+            _, state, data = state.result()
+            if state is self.Running:
+                return
+            raise data
         except BaseException:
             # Any error during construction (e.g. KeyboardInterrupt) risks leaving a background thread running on the
             # system, expecting work. While this class can't be made interrupt-safe generally, it is easy to signal for
@@ -745,31 +745,40 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             else:
                 self._fail(job)  # Abandoned (or here, in a forked process)
 
-    def _main(self):
-        async def run():
-            if (task := asyncio.current_task()) is None:
-                raise TypeError(
-                    "Invariant violation: asyncio.current_task() returned None in a task (known defective patterns using nest-asyncio may be present)"
-                )
-            self._expiry.reset(self._idle_timeout)  # "Reset that clock!" - Idris Elba
-            self._log(logging.DEBUG, "Started, with an idle timeout of %ss", self._idle_timeout, stacklevel=2)
-            self._runner.set_result(task)
-            await self._parent_task(self)
+    async def _get_main_task(self) -> asyncio.Task:
+        if (task := asyncio.current_task()) is None:
+            raise TypeError(
+                "Invariant violation: asyncio.current_task() returned None in a task (known defective patterns using nest-asyncio may be present)"
+            )
 
-        loop = self._loop
+        parent = self._parent_task(self)
+        if isinstance(parent, asyncio.Task):
+            task = parent
+        else:
+            task = asyncio.create_task(parent)
+        self._expiry.reset(self._idle_timeout)  # "Reset that clock!" - Idris Elba
+        self._log(logging.DEBUG, "Started, with an idle timeout of %ss", self._idle_timeout, stacklevel=2)
+        self._transition(self.Running, task)
+        return await asyncio.sleep(0, result=task)
+
+    def _main(self, loop_factory):
+        parent_task = None
         try:
+            loop = loop_factory()
+            parent_task = loop.run_until_complete(self._get_main_task())
             try:
-                loop.run_until_complete(loop.create_task(run()))
+                loop.run_until_complete(parent_task)
             except (Exception, asyncio.CancelledError) as ex:
                 # If a stop came first, it has recorded why already, so this does nothing. Otherwise, the main task
                 # raised (CancelledError included) of its own accord.
                 stopping = self._unclean_stop(f"main task raised {ex!r}", ex)
             else:
                 stopping = self._clean_stop("main task returned")
+
             if stopping:
                 # The main task ending was the stop, so it interrupts calls, as shutdown(cancel_futures=True) would
                 self._interrupt(True)
-            if self._runner.done():  # Else the main task never ran, so nothing could be submitted: nothing to drain
+            if parent_task.done():  # Else the main task never ran, so nothing could be submitted: nothing to drain
                 # One turn runs the start()s posted so far, whose calls _job() fails as interrupted; _finalize() fails any never started
                 loop.run_until_complete(asyncio.sleep(0))
                 # Let calls still in flight finish (or, if they were interrupted, clean up) before re-cancelling them and
@@ -784,7 +793,7 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             self._unclean_stop("the executor's event loop crashed", exc)
             raise
         finally:
-            ran = self._runner.done()  # Else nothing ran on the loop to clean up after, nor might its tasks be made
+            ran = parent_task and parent_task.done()  # Else nothing ran on the loop to clean up after, nor might its tasks be made
             # If run() couldn't launch at all for whatever reason (e.g. a user-supplied event loop that could not be
             # run), fail the runner future. The constructor waits on that future as a signal that the executor's ready;
             # failures here will crash the constructor with an informative error.

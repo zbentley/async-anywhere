@@ -8,7 +8,7 @@ from attrs import define, field, validators
 
 @define(kw_only=True)
 class Timer:
-    _loop: asyncio.AbstractEventLoop = field()
+    _loop: None | asyncio.AbstractEventLoop = field(default=None)
     _callback: Callable[[], Any] = field(validator=validators.is_callable())
     _handle: asyncio.TimerHandle | None = field(default=None)
 
@@ -18,4 +18,6 @@ class Timer:
         if seconds is None or seconds == float("inf"):
             self._handle = None
         else:
+            if self._loop is None:
+                self._loop = asyncio.get_running_loop()
             self._handle = self._loop.call_later(seconds, self._callback)
