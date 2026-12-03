@@ -18,7 +18,7 @@ from _pytest.threadexception import ThreadExceptionMeta, thread_exceptions as th
 from async_anywhere.executors import EventLoopExecutor
 
 pytest.register_assert_rewrite("tests.test_executors.utils")  # Before test modules import it
-from tests.test_executors.utils import tracked  # noqa: E402
+from tests.test_executors.utils import LoggerWatcher, tracked  # noqa: E402
 
 if sys.platform == "win32":
     uvloop = None  # No Windows build: see pyproject.toml
@@ -37,12 +37,14 @@ class LogsErrors:
 
 
 class AsyncioLoop(LogsErrors, asyncio.EventLoop):
+    # TODO remove after https://github.com/agronholm/anyio/issues/1534 fixed
     pass
 
 
 if uvloop is not None:
 
     class UvloopLoop(LogsErrors, uvloop.Loop):
+        # TODO remove after https://github.com/agronholm/anyio/issues/1534 fixed
         pass
 
 
@@ -83,9 +85,9 @@ def pytest_collection_finish(session):
 
 
 def pytest_generate_tests(metafunc):
-    # Async tests (which anyio's plugin runs) run on asyncio, with its own loop and with uvloop's, or on the backends
-    # their backends marker names: trio too, for tests written against anyio's API (or trio's) rather than asyncio's
+    # Async tests (which anyio's plugin runs) run on lots of different backends. Set those backends up correctly.
     if "anyio_backend" in metafunc.fixturenames:
+        # TODO simplify after https://github.com/agronholm/anyio/issues/1534 fixed
         backends = {
             "asyncio": ("asyncio", {"loop_factory": AsyncioLoop}),
             # A timeout's signal fails a test that hangs, but anyio's trio runner then waits forever for the run to end
@@ -157,3 +159,16 @@ def strict_teardown(request, caplog):
         )
     if problems:
         pytest.fail("\n".join(problems), pytrace=False)
+
+
+# TODO remove after https://github.com/agronholm/anyio/issues/1534 fixed
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    ran = yield
+    with LoggerWatcher(logging.getLogger("asyncio")) as watcher:
+        gc.collect()  # Again, as pytest lets go of what it held for the test (its logs, say) after strict_teardown()
+    errors = [f"asyncio logged an error late: {r.getMessage()}" for r in watcher.records if r.levelno >= logging.ERROR]
+    if len(errors) > 0 and not item.get_closest_marker("logs_asyncio_errors"):
+        call = pytest.CallInfo.from_call(lambda: pytest.fail("\n".join(errors), pytrace=False), "teardown")
+        item.ihook.pytest_runtest_logreport(report=item.ihook.pytest_runtest_makereport(item=item, call=call))
+    return ran
