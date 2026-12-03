@@ -98,6 +98,7 @@ executor.shutdown(wait=True, cancel_futures=True).result()
 - Jobs can automatically be `await`ed on from `asyncio`, `trio`, `anyio`, and more without special handling.
 - Correct and non-reference-leaking exception propagation from jobs to callers.
 - Support for many stdlib APIs that work with `concurrent.futures.Executor` instances.
+- Support for many stdlib APIs that work with `asyncio.Future` or `asyncio.Task` instances.
 - Executors use daemon threads, and so cannot block interpreter shutdown.
 - Observable running/stopping/stopped state.
 - Competitive overhead/performance versus the standard library and other available async-bridging libraries.

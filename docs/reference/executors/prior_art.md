@@ -31,7 +31,7 @@ Neither `asgiref` nor AnyIO provides:
 
 There are a ton of libraries on PyPi which perform a similar function to `EventLoopExecutor` (e.g. [palitra](https://pypi.org/project/palitra/) or [async-utils](https://pypi.org/project/mikeshardmind-async-utils/)): they wrap an event loop in a thread and route work to/from it.
 
-However, all of those libraries that we have found are built around specific runtime assumptions (regarding, for example, fork safety; whether code will be waited on from async or synchronous code; whether running jobs should be cancelled; what event loops should be used). Environments which violate those assumptions either are not supported or cause surprising failures.
+However, all of those libraries that we have found are built around specific runtime assumptions (e.g. fork safety, whether code will be waited on from async or synchronous code, whether running jobs should be cancelled, what event loops should be used, *et cetera*). Environments which violate those assumptions either are not supported by other libraries or cause surprising failures.
 
 `EventLoopExecutor` takes inspiration from such tools and aims to provide a superset of many of their features such that it can work in a wider range of environments:
 
@@ -49,6 +49,7 @@ However, all of those libraries that we have found are built around specific run
 - Jobs can automatically be `await`ed on from `asyncio`, `trio`, `anyio`, and more without special handling.
 - Correct and non-reference-leaking exception propagation from jobs to callers.
 - Support for many stdlib APIs that work with `concurrent.futures.Executor` instances.
+- Support for many stdlib APIs that work with `asyncio.Future` or `asyncio.Task` instances.
 - Executors use daemon threads, and so cannot block interpreter shutdown.
 - Observable running/stopping/stopped state.
 - Competitive overhead/performance versus the standard library and other available async-bridging libraries.

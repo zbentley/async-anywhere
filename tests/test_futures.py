@@ -355,6 +355,17 @@ def test_what_it_raises_doesnt_hold_it(method, finish, raises):
         gc.enable()
 
 
+def test_failing_with_a_falsy_exception_is_still_failing():
+    class Falsy(Exception):
+        def __bool__(self):
+            return False
+
+    (future := AwaitableFuture()).set_exception(error := Falsy())
+    with pytest.raises(Falsy) as raised:
+        future.raise_if_failed()
+    assert raised.value is error
+
+
 @pytest.mark.parametrize("method", ["result", "raise_if_failed"])
 def test_raising_its_exception_again_restarts_from_the_traceback_it_was_set_with(method):
     with pytest.raises(ValueError) as original:

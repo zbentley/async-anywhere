@@ -79,7 +79,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         >>> Thread(target=asyncio.run, args=(foo(),)).start()
         >>> # Set the result from anywhere:
         >>> Thread(target=fut.set_result, args=("All done!",)).start()
-        >>> # Wait from event loops without a wrapper:
+        >>> # Wait from event loops without a wrapper (Python 3.14+):
         >>> asyncio.run(fut)
         >>> # ... or synchronously:
         >>> print(fut.result(timeout=1))
@@ -317,8 +317,8 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
 
         Cancelling either the returned awaitable or the invocant cancels the other.
 
-        The returned future may not be new/unique; use :py:func:`asyncio.wrap_future` on the result of this
-        method if your code requires a unique future.
+        The returned future may not be new/unique; use :py:func:`asyncio.wrap_future` on the invocant
+        ``AwaitableFuture`` (not on the result of this method) if your code requires a unique future.
 
         Note:
             The returned object does *not* support calls to ``set_result()`` or ``set_exception()``. Attempting to call
@@ -677,7 +677,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
 
         Otherwise, does nothing.
         """
-        if error := self.exception_or_none():
+        if (error := self.exception_or_none()) is not None:
             raise error.with_traceback(self._exception_tb)
         if self.state is self._Cancelled:
             raise concurrent.futures.CancelledError
@@ -768,7 +768,8 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
     # For Executor API compliance
     def running(self) -> bool:
         """
-        Returns True if this future has *not* :term:`completed`, False otherwise.
+        Returns True if :py:meth:`set_running_or_notify_cancel` has started this future and it has not yet
+        :term:`completed`, False otherwise.
 
         :meta private:
 
@@ -804,9 +805,9 @@ class UncancellableAwaitableFuture[T](AwaitableFuture[T]):
     behavior: ``UncancellableAwaitableFuture``\ s behave as though ``asyncio.shield``\ ed
     when waited upon.
 
-    Calling to :py:meth:`cancel` on an ``UncancellableAwaitableFuture`` or on futures returned from
-    ``UncancellableAwaitableFuture.as_async_future()`` will return False and the future will not enter the cancelled
-    state.
+    Calling :py:meth:`cancel` on an ``UncancellableAwaitableFuture`` will return False and the future will not enter
+    the cancelled state. Cancelling a future returned from ``UncancellableAwaitableFuture.as_async_future()`` cancels
+    only that future, leaving the invocant alone.
 
     Note:
         ``UncancellableAwaitableFuture``\ 's behavior may cause unexpected side effects: code that calls ``.cancel()``

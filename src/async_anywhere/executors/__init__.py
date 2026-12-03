@@ -114,9 +114,9 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
         thread, event loop, or :py:obj:`contextvars.Context` is active when a callback runs.
 
         As with :py:obj:`concurrent.futures.Future` and :py:obj:`~concurrent.futures.ThreadPoolExecutor` etc., user-attached callbacks
-        to the executor's futures must not block, and must not raise :py:obj:`BaseException`\ s other than
-        :py:obj:`KeyboardInterrupt` or :py:obj:`SystemExit`. If they do, they risk breaking the executor's
-        invariants and corrupting or deadlocking it.
+        to the executor's futures must not block, and must never raise :py:obj:`KeyboardInterrupt` or
+        :py:obj:`SystemExit`. If they do, they risk breaking the executor's invariants and corrupting or deadlocking
+        it.
 
     Warning:
         Code within :term:`job`\ s or the :term:`main task` must not stop, close, or replace the running event loop, or
@@ -588,6 +588,10 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
 
             Note:
                 The returned AwaitableFuture may not be unique.
+
+            Note:
+                Done callbacks added to the returned AwaitableFuture will not run unless it is waited on, or otherwise
+                referenced, until the executor has shut down.
 
             Note:
                 If an executor's captive thread is blocked and its event loop is not running, users can still signal the

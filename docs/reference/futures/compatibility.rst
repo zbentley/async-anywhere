@@ -25,7 +25,7 @@ How :py:class:`AwaitableFuture` works with the standard library's functions for 
       - Can hang when a future finishes on a thread other than the waiting loop's.
         Use :py:meth:`as_async_future` instead.
     * - :py:func:`asyncio.wait_for`
-      - Yes
+      - No
       -
     * - :py:func:`asyncio.gather`
       - Yes
@@ -53,8 +53,8 @@ How :py:class:`AwaitableFuture` works with the standard library's functions for 
       - No
       - Returns False. Calling ``isfuture()`` on :py:meth:`as_async_future` returns True.
     * - :py:func:`asyncio.run`
-      - Yes
-      -
+      - Python 3.14+
+      - On Python 3.13, ``asyncio.run()`` takes only coroutines. ``await`` ``AwaitableFuture`` instances in a coroutine, or use :py:meth:`asyncio.loop.run_until_complete`, instead.
     * - :py:meth:`asyncio.loop.run_until_complete`
       - Yes
       -
