@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from functools import partial, update_wrapper
-from inspect import iscoroutinefunction
 from typing import Any, Callable, Coroutine, final
 from concurrent.futures import Executor
 from async_anywhere._util import BlockingChecker, ConditionProtected
@@ -91,8 +91,8 @@ class SingletonEventLoopExecutor(Executor):
         # Validate main() now, since we'll be using it in .get() and lazy=True might not validate it inside the executor
         # constructor:
         main = kwargs.setdefault("main", wait_forever)
-        if not iscoroutinefunction(main):
-            raise TypeError(f"main must be a coroutine function (an async def), not {main!r}")
+        if not callable(main):  # An async def, or anything else returning what can be awaited, as the executor takes
+            raise TypeError(f"main must be callable, not {main!r}")
         self._main, self._kwargs = main, kwargs
 
         self._cancel_futures_on_stopping_executors = cancel_futures_on_stopping_executors
@@ -134,6 +134,8 @@ class SingletonEventLoopExecutor(Executor):
             stored, main, previous = self._wrapped_executor, self._main, None if executor is None else executor._thread
 
             async def gated(new: EventLoopExecutor):  # Its main: run on its loop before anything else
+                # Its constructor waits for this first step, while get() holds what's taken below: so then, blocking
+                await asyncio.sleep(0)
                 if previous is not None:
                     new._log(
                         logging.DEBUG,
@@ -147,7 +149,7 @@ class SingletonEventLoopExecutor(Executor):
                     ...
                 if current is new and new.state is new.Running:  # Else it returns, stopping the executor
                     # Restarting its idle countdown, from run(), as this blocked: in the same step, so it can't fire first
-                    new._expiry.reset(new._idle_timeout)
+                    new._expiry.restart()
                     return await main(new)
 
             kwargs = {

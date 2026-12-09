@@ -14,6 +14,12 @@ on:
 permissions:
   contents: read
 
+# A newer run for the same branch or pull request cancels one still going. Called by a publishing workflow, github.workflow
+# is that workflow's name, so publishing runs only ever cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   pytest:
     continue-on-error: ${{ matrix.os == 'macos-latest' }}  # macos-verdict decides whether a macOS failure fails the run
