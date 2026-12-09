@@ -5,8 +5,10 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Callable, Collection
+from datetime import timedelta
 from enum import Enum, auto
 from functools import cache
+from math import inf
 from threading import RLock, Thread, current_thread
 from typing import final
 from weakref import ReferenceType
@@ -14,6 +16,17 @@ from weakref import ReferenceType
 from async_anywhere._util import fork_safety
 from async_anywhere._util.trio import TrioRuntime
 from async_anywhere.exceptions import WouldBlock
+
+
+def to_seconds(value: float | timedelta, name: str, *, require_positive: bool = False) -> float | None:
+    """Converts a duration to seconds, with positive infinity as None. Callers guard None on hot paths."""
+    if isinstance(value, timedelta):
+        value = value.total_seconds()
+    elif not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number of seconds or a timedelta, not {value!r}")
+    if require_positive and not value > 0:  # NaN too
+        raise ValueError(f"{name} must be positive, not {value!r}")
+    return None if value == inf else value
 
 
 class BlockingSentinel(Enum):

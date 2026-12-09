@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 from concurrent.futures._base import CANCELLED_AND_NOTIFIED, FINISHED, PENDING, RUNNING
+from datetime import timedelta
 from functools import partial
-from math import isinf
 from threading import Thread
 from time import monotonic
 from typing import Any, Awaitable, Callable, Self, Collection, Iterable, Final, Literal
 
-from async_anywhere._util import BlockingChecker, BlockingSentinel, futures_logger
+from async_anywhere._util import BlockingChecker, BlockingSentinel, futures_logger, to_seconds
 from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
 from async_anywhere._util.trio import TrioRuntime
 from async_anywhere.futures._asyncio import AsyncioAwaitableFuture
@@ -373,7 +373,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         self._invoke_callbacks()
         return True
 
-    def _get_result(self, expect_success: bool, timeout: float | None):
+    def _get_result(self, expect_success: bool, timeout: float | timedelta | None):
         try:
             match self._last_transition[1]:  # Rereads below can't tear: see the note above _Pending
                 case self._Succeeded if expect_success:
@@ -386,11 +386,10 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
                     return self._last_transition[2]
                 case self._Cancelled:
                     raise concurrent.futures.CancelledError
+            if timeout is not None:
+                timeout = to_seconds(timeout, "timeout")  # Positive infinity becomes None, i.e. wait forever
             if self._blocking_checker is not None and (timeout is None or timeout > 0):  # Else it only polls
                 self._blocking_checker.check(self)
-            # Convert positive infinity to None/wait-forever
-            if timeout is not None and timeout > 0 and isinf(timeout):
-                timeout = None
             with self._condition:
                 if not self._condition.wait_for(self.done, timeout):
                     raise TimeoutError
@@ -398,24 +397,25 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         finally:
             del self
 
-    def result(self, timeout: float | None = None) -> T:
+    def result(self, timeout: float | timedelta | None = None) -> T:
         """
         Synchronously waits for this future's result, optionally with a timeout, like
         :py:meth:`concurrent.futures.Future.result` but with some additional behavior.
 
         If this future has not yet :term:`completed` when this method is called, one of several things happens:
 
-        #. If timeout is zero, :py:obj:`TimeoutError` is raised.
+        #. If timeout is less than or equal to zero, :py:obj:`TimeoutError` is raised.
         #. If any of the threads or event loops passed to the ``prevent_blocking_wait_within`` constructor parameter is
            the thread or event loop running in the caller of this method, :py:exc:`WouldBlock` is raised.
         #. Otherwise, waits for ``timeout`` seconds for this future to complete. If it succeeds, its result is returned.
            If it fails with an exception or is cancelled, that error is raised. If it doesn't complete in time,
            :py:obj:`TimeoutError` is raised.
 
+
         Args:
-            timeout: Positive floating point number of seconds to wait for this future to complete, or None. If
-                ``timeout`` is None or positive infinity, waits forever. If ``timeout`` is zero, this method runs in
-                constant time.
+            timeout: How long to wait for this future to complete. Must be a floating point number of seconds, or a
+                :py:class:`datetime.timedelta`, or None. If ``timeout`` is None or positive infinity, waits forever. If
+                ``timeout`` is less than or equal to zero, this method runs in constant time.
 
         Raises:
             :py:obj:`TimeoutError`: if waiting for completion times out.
@@ -437,7 +437,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         finally:
             del self
 
-    def exception(self, timeout: float | None = None) -> BaseException | None:
+    def exception(self, timeout: float | timedelta | None = None) -> BaseException | None:
         """
         Works just like :py:meth:`result`, but returns the exception with which this future was
         :term:`completed`, if any.
