@@ -44,8 +44,8 @@ class AsyncAnywhereException(ABC, Exception):
 
     Code in this library that raises exceptions (including stdlib Exceptions and :py:exc:`AsyncAnywhereException`\ s)
     does so in a way that does not artificially prolong object lifetimes (e.g. this library will not raise errors whose
-    handling or storage results in an event loop not being garbage collected when it should be). If you find that this is
-    not the case in a specific situation, :ref:`file a bug <reporting_issues>`.
+    handling or storage results in an event loop not being garbage collected when it should be). If you find that this
+    is not the case in a specific situation, :ref:`file a bug <reporting_issues>`.
     """
 
     __slots__ = ()
@@ -152,8 +152,13 @@ class EventLoopExecutorStopped(AsyncAnywhereException, Exception):
 
 
 class CleanStop(EventLoopExecutorStopped):
-    r"""Indicates that an :py:class:`EventLoopExecutor` stopped without :ref:`cancelling <cancellation>` any :term:`job`\ s (the
-    :term:`main task` is always cancelled regardless)."""
+    r"""Indicates that an :py:class:`EventLoopExecutor` stopped without error: because it expired, because it was shut
+    down without :ref:`cancelling <cancellation>` any :term:`job`\ s, or because its :term:`main task` returned.
+
+    In-flight jobs are generally waited on to completion rather than cancelled, though they may still be cancelled (if
+    the main task returned, or by a later ``EventLoopExecutor.shutdown(cancel_futures=True)``). The main task, if still
+    running, is cancelled regardless. See :ref:`cancellation`.
+    """
 
 
 class EventLoopExecutorBroken(EventLoopExecutorStopped, ABC):
@@ -172,8 +177,10 @@ class EventLoopExecutorForked(EventLoopExecutorBroken):
 
 
 class JobCancelledByExecutorShutdown(AsyncAnywhereException, concurrent.futures.CancelledError):
-    r"""Raised from attempts to wait on an :py:class:`EventLoopExecutor`'s :term:`job` that has been :ref:`cancelled <cancellation>` due to
-    an executor stop condition that cancels running work (e.g. ``EventLoopExecutor.shutdown(cancel_futures=True)``)."""
+    r"""Raised after waiting for an :py:class:`EventLoopExecutor`'s :term:`job` that has been
+    :ref:`cancelled <cancellation>` due to an executor stop condition that cancels running work (e.g.
+    ``EventLoopExecutor.shutdown(cancel_futures=True)``). Jobs are generally waited on to completion before this error
+    is raised. If a job handles the cancellation (e.g. returns a value anyway), waiters get that outcome instead."""
 
     @classmethod
     def from_cancellation(

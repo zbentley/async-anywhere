@@ -25,7 +25,7 @@ When an executor is stopped, the following behavior happens:
 2. The executor is put into the `Stopping` State.
 3. The executor's captive event loop then waits for all [job](https://async-anywhere.readthedocs.io/en/latest/reference/Glossary.html#term-job)s to complete. Jobs and the [main task](https://async-anywhere.readthedocs.io/en/latest/reference/Glossary.html#term-main-task) can receive cancellations during this phase: see [Cancellation with `EventLoopExecutor`](https://async-anywhere.readthedocs.io/en/latest/reference/executors/cancellation.html).
    - This step is skipped when an executor is stopped due to `os.fork()`, in the child process.
-4. Once those jobs have completed, if the [main task](https://async-anywhere.readthedocs.io/en/latest/reference/Glossary.html#term-main-task) is still running, and has not been cancelled, `asyncio.Task.cancel()` is called on it.
+4. Once those jobs have completed, if the [main task](https://async-anywhere.readthedocs.io/en/latest/reference/Glossary.html#term-main-task) is still running, and the executor has not already cancelled it, `asyncio.Task.cancel()` is called on it.
    - This step is skipped when an executor is stopped due to `os.fork()`, in the child process.
 5. Once all jobs have completed (or once waiting for them fails due to e.g. a broken event loop), `asyncio.Task.cancel()` is called on *all* remaining tasks on the executor's event loop (including any still-running jobs, the main task, and tasks created/backgrounded by them).
    - This step is skipped when an executor is stopped due to `os.fork()`, in the child process.

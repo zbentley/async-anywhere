@@ -56,7 +56,7 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
     :ref:`cancel <cancellation>` those jobs.
 
     An executor runs until :ref:`stopped <stopping>`, after which it will not accept new
-    jobs. In-progress jobs and the :term:`main task` may be cancelled, or may continue running, depending on how a stop was triggered.
+    jobs. In-progress jobs and the :term:`main task` may be cancelled, or may be left running without a cancellation, depending on how a stop was triggered.
 
     Note:
         Every method in an Executor's public API can be called (and its result waited for, if it returns a future) from
@@ -578,7 +578,7 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             cancel_futures (bool): If True, :term:`job`\ s running on the executor and its :term:`main task`
                 will be :ref:`cancelled <cancellation>` (by calling ``.cancel()`` on the :py:obj:`asyncio.Task`\ s that contain them). If
                 False, jobs will not be cancelled, but the main task
-                `will` be cancelled if it has not already been cancelled for any reason.
+                `will` be cancelled if the executor has not already cancelled it.
 
                 Note:
                     Jobs and the main task will be cancelled `each time` ``shutdown(cancel_futures=True)`` is called. Async code can be
