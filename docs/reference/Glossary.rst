@@ -15,7 +15,7 @@ Glossary
         User-supplied Python code that executes in the captive thread of an EventLoopExecutor, besides what the :term:`main task` awaits. Any of:
             #. Code passed to the executor via ``executor.submit()``.
             #. Code decorated with ``@executor.bridge``.
-            #. Code in the ``main=`` function, which runs as the executor's first job.
+            #. Code in the :term:`main task`, which runs as the executor's first job.
 
     code in an executor
     code in a worker

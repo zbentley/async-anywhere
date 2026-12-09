@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+from math import isinf
 from typing import Any, Callable
 
 from attrs import define, field, validators
@@ -12,7 +13,7 @@ class Timer:
     # The countdown each restart() begins, given in seconds or as a timedelta: None, given as float("inf"), for none
     seconds: float | None = field()
     _callback: Callable[[], Any] = field(validator=validators.is_callable())
-    _loop: asyncio.AbstractEventLoop = field(init=False)  # That of its first countdown: unset till then
+    _loop: asyncio.AbstractEventLoop | None = field(default=None)
     _handle: asyncio.TimerHandle | None = field(default=None)
 
     def __attrs_post_init__(self):
@@ -22,7 +23,7 @@ class Timer:
             raise TypeError(f"idle_timeout must be a number of seconds or a timedelta, not {self.seconds!r}")
         if not self.seconds > 0:  # NaN too
             raise ValueError(f"idle_timeout must be positive, not {self.seconds!r}")
-        if self.seconds == float("inf"):
+        if isinf(self.seconds):
             self.seconds = None
 
     def restart(self):
@@ -31,13 +32,14 @@ class Timer:
         if self.seconds is None:
             self._handle = None
         else:
-            try:
-                loop = self._loop
-            except AttributeError:  # Its first countdown: on the loop it counts down on from then on (see _job())
+            if (loop := self._loop) is None:
                 loop = self._loop = asyncio.get_running_loop()
             self._handle = loop.call_later(self.seconds, self._callback)
 
     def suspend(self):
-        if self._handle is not None:
+        try:
             self._handle.cancel()
+        except AttributeError:
+            pass
+        finally:
             self._handle = None
