@@ -127,8 +127,8 @@ class StateTrackerError(AsyncAnywhereException, asyncio.InvalidStateError, concu
         errprefix = f"{source.__class__.__qualname__}[state={source.state.name}]"
         super().__init__(f"{errprefix}: {msg.strip(" :")}: {desc}")
 
-    @classmethod
-    def _state_names(cls, *states: State) -> str:
+    @staticmethod
+    def _state_names(*states: State) -> str:
         assert len(states) > 0
         if len(states) == 1:
             return states[0].name

@@ -85,9 +85,9 @@ class ExecutorThread(Thread):
             if job.terminal:
                 return
 
-    @classmethod
+    @staticmethod
     def make_loop(
-        cls, executor: EventLoopExecutor, loop_factory: Callable[[], asyncio.AbstractEventLoop]
+        executor: EventLoopExecutor, loop_factory: Callable[[], asyncio.AbstractEventLoop]
     ) -> tuple[asyncio.Task, asyncio.Future[Awaitable]]:
         from async_anywhere.executors import _current_executor  # Here, as that module imports this one
 
@@ -112,8 +112,8 @@ class ExecutorThread(Thread):
             loop.close()
             raise
 
-    @classmethod
-    def abandon(cls, made: AwaitableFuture[tuple[asyncio.Task, asyncio.Future[Awaitable]]] | None):
+    @staticmethod
+    def abandon(made: AwaitableFuture[tuple[asyncio.Task, asyncio.Future[Awaitable]]] | None):
         # This thread's last call, once make_loop()'s has run (if it was queued): closing what that made, if anything
         if made is not None and made.exception() is None:
             unstarted, _ = made.result()
@@ -126,9 +126,8 @@ class ExecutorThread(Thread):
             finally:
                 loop.close()
 
-    @classmethod
+    @staticmethod
     async def call_main(
-        cls,
         executor: EventLoopExecutor,
         main: Callable[[EventLoopExecutor], Awaitable],
         returned: asyncio.Future[Awaitable],

@@ -59,6 +59,9 @@ class chain(enum.IntFlag):  # noqa: N801 (Lower case, deliberately)
             # Into the other kind of future, a cancellation becomes that kind's: as asyncio's own chaining does, and back
             if into_asyncio:
                 value = asyncio.futures._convert_future_exc(value)
+            # Match exact type, as in _convert_future_exc().
+            # TODO is that stdlib behavior good, or is supporting custom cancel error subclasses a better idea and that's
+            #  just legacy cruft?
             elif type(value) is asyncio.CancelledError:
                 value = concurrent.futures.CancelledError(*value.args).with_traceback(value.__traceback__)
         if into_asyncio and asyncio._get_running_loop() is not (loop := other.get_loop()):
