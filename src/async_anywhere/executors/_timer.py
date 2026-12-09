@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
-from math import isinf
 from typing import Any, Callable
 
 from attrs import define, field, validators
+
+from async_anywhere._util import to_seconds
 
 
 @define(kw_only=True)
@@ -17,14 +17,7 @@ class Timer:
     _handle: asyncio.TimerHandle | None = field(default=None)
 
     def __attrs_post_init__(self):
-        if isinstance(self.seconds, timedelta):
-            self.seconds = self.seconds.total_seconds()
-        if not isinstance(self.seconds, (int, float)):
-            raise TypeError(f"idle_timeout must be a number of seconds or a timedelta, not {self.seconds!r}")
-        if not self.seconds > 0:  # NaN too
-            raise ValueError(f"idle_timeout must be positive, not {self.seconds!r}")
-        if isinf(self.seconds):
-            self.seconds = None
+        self.seconds = to_seconds(self.seconds, "idle_timeout", require_positive=True)
 
     def restart(self):
         if self._handle is not None:

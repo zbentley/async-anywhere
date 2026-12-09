@@ -13,6 +13,7 @@ import time
 import traceback
 import warnings
 import weakref
+from datetime import timedelta
 
 import anyio
 import pytest
@@ -58,6 +59,17 @@ def test_awaiting_a_done_future_needs_no_loop():
     future.cancel()
     with pytest.raises(asyncio.CancelledError):  # asyncio's, as wrap_future() would give, not concurrent.futures'
         future.__await__().send(None)
+
+
+@pytest.mark.parametrize("method", ["result", "exception"])
+def test_timeouts_can_be_timedeltas(method):
+    future = AwaitableFuture()
+    with pytest.raises(TimeoutError):
+        getattr(future, method)(timedelta(milliseconds=10))
+    with pytest.raises(TimeoutError):
+        getattr(future, method)(timedelta(0))
+    future.set_result("done")
+    assert getattr(future, method)(timedelta(seconds=1)) == ("done" if method == "result" else None)
 
 
 @pytest.mark.parametrize("method", ["result", "exception"])
