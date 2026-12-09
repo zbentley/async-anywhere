@@ -25,15 +25,11 @@ wheels = [
 
 [[package]]
 name = "anyio"
-version = "4.16.0"
-source = { registry = "https://pypi.org/simple" }
+version = "4.16.0.post34"
+source = { git = "https://github.com/xixi-box/anyio?rev=7c5b7c01338024578a314dd2894eed0750d93059#7c5b7c01338024578a314dd2894eed0750d93059" }
 dependencies = [
     { name = "idna" },
     { name = "typing-extensions", marker = "python_full_version < '3.15'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/a1/98/7e457a3b014976887a050561955c0b76e1e7e2d6e27b78ecef2ef80518f2/anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb", size = 310971, upload-time = "2026-11-01T11:20:07.282Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl", hash = "sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026", size = 134521, upload-time = "2026-11-01T11:20:05.59Z" },
 ]
 
 [[package]]
@@ -94,7 +90,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "anyio", specifier = ">=4.16.0" },
+    { name = "anyio", git = "https://github.com/xixi-box/anyio?rev=7c5b7c01338024578a314dd2894eed0750d93059" },
     { name = "asgiref", specifier = ">=3.13.0" },
     { name = "black", specifier = ">=26.10.1" },
     { name = "coverage", extras = ["toml"], specifier = ">=7.17.5" },
