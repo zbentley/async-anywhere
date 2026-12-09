@@ -86,6 +86,8 @@ class Held(Expiring):
     blocked_for = 0
 
     async def _run(self):
+        await asyncio.sleep(0)  # Its constructor waits for this first step, so the test can't mark "called" till then
+        self.mark("blocking")
         self.reached("called").result(5)
         time.sleep(self.blocked_for)
         await self.runloop
@@ -107,7 +109,7 @@ class BlockedAtFirst(Held):
 
 async def test_calls_made_before_expiry_hold_it_off_though_the_loop_is_blocked(executor_loop):
     async with running(BlockedAtFirst) as worker:
-        await worker.reached("_run")  # Blocking its loop: else the call is queued before its parent task's first step
+        await worker.reached("blocking")  # So the call is queued as the loop is blocked, not before that step ran
         call = worker.work()
         worker.mark("called")
         # Accepted, so it holds off the overdue countdown, though uvloop runs overdue timers before callbacks queued

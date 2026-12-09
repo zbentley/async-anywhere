@@ -7,15 +7,15 @@ Glossary
         An instance of EventLoopExecutor.
 
     main task
-        The async function passed to the ``main=`` keyword argument to ``EventLoopExecutor``'s constructor, which is
-        wrapped in a :py:obj:`asyncio.Task` and executed as the first task on the executor's event loop. An executor
-        will shut itself down as soon as its main task finishes.
+        The function passed to the ``main=`` keyword argument to ``EventLoopExecutor``'s constructor. It is awaited
+        as the executor's first :term:`job`. An executor will shut itself down as soon as its main task finishes.
 
     job
     jobs
-        User-supplied Python code that executes in the captive thread of an EventLoopExecutor, besides the :term:`main task`. Either of:
+        User-supplied Python code that executes in the captive thread of an EventLoopExecutor, besides what the :term:`main task` awaits. Any of:
             #. Code passed to the executor via ``executor.submit()``.
             #. Code decorated with ``@executor.bridge``.
+            #. Code in the ``main=`` function, which runs as the executor's first job.
 
     code in an executor
     code in a worker

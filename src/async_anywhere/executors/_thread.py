@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
+import sys
 from contextvars import Context
+from contextlib import suppress
 from inspect import isawaitable
 from queue import SimpleQueue
 from threading import Thread
 from typing import TYPE_CHECKING, Awaitable, Callable
 
+from async_anywhere.exceptions import EventLoopExecutorStopped
 from async_anywhere.futures import AwaitableFuture
-from async_anywhere.state_tracker.waitable import WaitableStateTracker
 
 if TYPE_CHECKING:
     from async_anywhere.executors import EventLoopExecutor
@@ -51,8 +52,18 @@ class ExecutorThread(Thread):
 
     def __init__(self, name: str):
         self._work: SimpleQueue[ExecutorThreadCall] = SimpleQueue()
-        super().__init__(name=name, daemon=True)
-        self.start()  # Before it's given a call, so nothing runs as its maker waits for this
+        # On 3.14, threads can (depending on the value of thread_inherit_context) take a populated context kwarg. When
+        # they do, that context reference lives as long as the thread object, which can cause unexpected reference
+        # liveness, so zero it out to an unused empty context on pythons where that value is accepted.
+        if sys.version_info >= (3, 14):
+            super().__init__(name=name, daemon=True, context=Context())
+        else:
+            super().__init__(name=name, daemon=True)
+        try:
+            self.start()
+        except BaseException:  # Opportunistic handling for e.g. Ctrl+C
+            self.run_job(True, bool)
+            raise
 
     def run_job[T, **P](
         self, terminal: bool, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
@@ -74,27 +85,6 @@ class ExecutorThread(Thread):
             if job.terminal:
                 return
 
-    def start_executor(
-        self,
-        executor: EventLoopExecutor,
-        main: Callable[[EventLoopExecutor], Awaitable],
-        returned: asyncio.Future[Awaitable],
-    ):
-        # From the executor's constructor, once it's whole: runs its loop here, and calls main as its first job
-        # WaitableStateTracker's, without the executor's blocking checks: what its constructor waits for, not its jobs
-        stopping = WaitableStateTracker.wait_for_state(executor, executor.Stopping)
-        self.run_job(True, executor._main)
-        try:
-            # In a fresh context, like the main task's: main's error raises here
-            Context().run(executor.submit, self._call_main, executor, main, returned).result()
-            # Then, briefly, the first steps of what it returned, which needn't end (or may block)
-            concurrent.futures.wait([stopping], timeout=0.001)
-            if stopping.done():  # Stopped as it was made (its main task ended, say), so it can't run what it's given
-                raise stopping.result().copy()
-        except BaseException:
-            executor.shutdown(wait=False)  # This thread finishes once the executor has stopped
-            raise
-
     @classmethod
     def make_loop(
         cls, executor: EventLoopExecutor, loop_factory: Callable[[], asyncio.AbstractEventLoop]
@@ -113,7 +103,9 @@ class ExecutorThread(Thread):
             returned = loop.create_future()
 
             async def main_task():  # Its first step, before any call's (no eager start), awaits what main returns
-                await (await returned)
+                awaitable = await returned
+                executor._expiry.restart()  # As late as it can be: what was submitted before couldn't run till now
+                await awaitable
 
             return loop.create_task(main_task()), returned
         except BaseException:
@@ -121,17 +113,21 @@ class ExecutorThread(Thread):
             raise
 
     @classmethod
-    def abandon(cls, made: AwaitableFuture[tuple[asyncio.Task, asyncio.Future[Awaitable]]]):
-        # This thread's last call, once make_loop()'s has run: closing what that made, unless it failed first
-        if made.exception() is None:
+    def abandon(cls, made: AwaitableFuture[tuple[asyncio.Task, asyncio.Future[Awaitable]]] | None):
+        # This thread's last call, once make_loop()'s has run (if it was queued): closing what that made, if anything
+        if made is not None and made.exception() is None:
             unstarted, _ = made.result()
-            unstarted.cancel()  # So its coroutine closes without running, rather than warning it never ran
             loop = unstarted.get_loop()
-            loop.run_until_complete(asyncio.wait([unstarted]))
-            loop.close()
+            try:
+                unstarted.cancel()  # So its coroutine closes without running, rather than warning it never ran
+                # Run as it is, rather than awaited from a task the loop's task factory makes, which may be what failed
+                with suppress(asyncio.CancelledError):
+                    loop.run_until_complete(unstarted)
+            finally:
+                loop.close()
 
     @classmethod
-    def _call_main(
+    async def call_main(
         cls,
         executor: EventLoopExecutor,
         main: Callable[[EventLoopExecutor], Awaitable],
@@ -146,3 +142,16 @@ class ExecutorThread(Thread):
         if not isawaitable(awaitable):
             raise TypeError(f"main must return an awaitable, not {awaitable!r}")
         returned.set_result(awaitable)
+        # Start the main task running, then step the loop once (more steps would wait on the main task's later steps,
+        # which may block: the singleton's main does) to make sure it
+        # doesn't immediately crash. Any errors we raise from the constructor here are best-effort (the main task could
+        # always crash right after we construct), but the louder reporting is useful even given that.
+        del returned
+        await asyncio.sleep(0)
+
+        if executor.state is not executor.Running:
+            raise executor.last_transition[2].copy()
+        if (task := executor._main_task).done():
+            raise EventLoopExecutorStopped(
+                "main task ended as its executor was made", None if task.cancelled() else task.exception()
+            )

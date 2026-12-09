@@ -4,7 +4,7 @@ import asyncio
 import concurrent.futures
 import logging
 import warnings
-from contextvars import ContextVar, copy_context
+from contextvars import Context, ContextVar, copy_context
 from datetime import timedelta
 from functools import partial, update_wrapper
 from inspect import isawaitable
@@ -218,8 +218,8 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
                 ``shutdown(wait=False, cancel_futures=True)``.
 
                 Construction waits for the synchronous call to ``main()`` to return, so it should not unduly block
-                before returning an awaitable. If ``main(executor)`` raises, or returns something that can't be awaited,
-                construction will fail.
+                before returning an awaitable. If ``main(executor)`` raises, or returns something that can't be awaited
+                or errors immediately when awaited, construction will fail.
 
             idle_timeout: An amount of time spent idle, after which the executor will stop itself via
                 ``shutdown(wait=False)``. The time-spent-idle tracker resets every time a job is submitted to an
@@ -232,6 +232,9 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
                 This function will only be called on the executor's captive thread. It is not recommended to return an
                 event loop from this function that was constructed on a different thread, as many event loop
                 implementations bind to thread-specific or global state when constructed.
+
+                Retrieving the running event loop inside an executor and then interacting with it from other threads is
+                not supported and may break the executor.
 
                 Construction waits for ``loop_factory()`` to return, so it should not unduly block. If it fails or
                 returns something other than an event loop, construction will fail.
@@ -246,16 +249,17 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
                     Using this logger must not unduly block the event loop. Loggers that wait on network services or
                     slow disks can cause the executor to hang.
         """
-        # Checking idle_timeout before the loop is made, so that raising for it leaves nothing to clean up
+        # Construct the timer and validate the timeout
         expiry = Timer(seconds=idle_timeout, callback=lambda: self._clean_stop("expired") and self._interrupt(True))
         if logger is None:
             logger = logging.getLogger(EventLoopExecutor.__qualname__)
 
         super().__init__()
-        self._condition.replace_value(set())  # Its jobs: see _condition
-        thread = ExecutorThread(name=logger.name)  # Started, running what it's given in a fresh context of its own
-        made = thread.run_job(False, thread.make_loop, self, loop_factory)
+        self._condition.replace_value(set())  # Set the job-tracking structure, protected by the lock.
+        thread = ExecutorThread(name=logger.name)  # Start a new captive daemon thread
+        made = None
         try:
+            made = thread.run_job(False, thread.make_loop, self, loop_factory)
             blocking_checker = BlockingChecker() if _blocking_checker is None else _blocking_checker
             blocking_checker.add(thread)  # Prevent blocking waits on the captive thread
             main_task, returned = made.result()
@@ -269,16 +273,25 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
                 cancellation_forwarder=self._forward_cancellations,
             )
             ForkSafeInstanceTracker.register_fork_safety(self)
-            # Unless the main task was cancelled first (as the executor stopped). Added before its loop runs.
             returned.add_done_callback(
                 lambda done: done.cancelled() or self._log(logging.DEBUG, "Started", stacklevel=2)
             )
-            thread.start_executor(self, main, returned)
+            # Once an executor is fully constructed, kick off its main task and, if it's awaitable, leave it running
+            # for the remainder of the executor's lifecycle.
+            try:
+                thread.run_job(True, self._main)
+                # Until now, _main is waiting for a task object to run; give it the user-supplied main task and make
+                # sure it can await it for at least one step, erroring if that fails:
+                Context().run(self.submit, thread.call_main, self, main, returned).result()
+            except BaseException as ex:
+                self._unclean_stop(f"constructor raised {ex!r}", ex)
+                self.shutdown(wait=False)
+                raise
         except BaseException:
             # Any error during construction (e.g. KeyboardInterrupt) risks leaving a background thread running on the
             # system, expecting work. While this class can't be made interrupt-safe generally, it is easy to signal for
             # thread shutdown when loop-existential errors occur early in the executor's lifecycle, so we do that here.
-            thread.run_job(True, thread.abandon, made)  # Its last call, unless start_executor() has queued _main()
+            thread.run_job(True, thread.abandon, made)  # Its last call, unless _main() was queued above
             raise
 
     def submit[**P, T](
