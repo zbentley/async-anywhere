@@ -23,6 +23,7 @@ concurrency:
 jobs:
   pytest:
     continue-on-error: ${{ matrix.os == 'macos-latest' }}  # macos-verdict decides whether a macOS failure fails the run
+    timeout-minutes: 15  # pytest-timeout can't catch xdist hanging after the tests: https://github.com/pytest-dev/pytest-xdist/issues/1313
     strategy:
       fail-fast: false
       matrix:

@@ -50,7 +50,8 @@ class SlowCleanup(Expiring):
             await self.runloop
         except asyncio.CancelledError:
             self.mark("cleaning up")
-            await asyncio.sleep(IDLE * 2.5)  # Longer than the idle timeout. Cancelling this again would cut it short.
+            # Longer than the idle timeout. Cancelling this again would cut it short.
+            await asyncio.sleep(self.idle_timeout * 2.5)
             self.mark("cleaned up")
             raise
 
@@ -394,10 +395,14 @@ async def test_a_callers_cancellation_after_an_interrupt_doesnt_cancel_the_call_
         assert worker.reached("tidied").result_or_none() == 1  # Not cut short
 
 
+class SlowerCleanup(SlowCleanup):
+    idle_timeout = IDLE * 4  # So that the stop comes first, though this thread is slow to make it (as on loaded CI)
+
+
 @TIMING_SENSITIVE  # With interrupt, expiry stopping the worker first would have the stop cancel the cleanup again
 @pytest.mark.parametrize("interrupt", [False, True])
 async def test_stop_cleanup_outlasting_the_idle_timeout_isnt_cut_short(interrupt):
-    async with running(SlowCleanup) as worker:
+    async with running(SlowerCleanup) as worker:
         await worker.shutdown(wait=False, cancel_futures=interrupt)
         assert worker.reached("cleaned up").done()
 

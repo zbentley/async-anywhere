@@ -52,6 +52,7 @@ dev = [
   "pytest-repeat>=0.9.4",
   "pytest-rerunfailures>=16.7",
   "pytest-timeout>=2.4.0",
+  "pytest-xdist>=3.8.0",
   "ruff>=0.17.6",
   "sphinx>=9.2.0",
   "sphinx-autobuild>=2025.8.25",
@@ -84,12 +85,15 @@ addopts = [
     "-vvx",
   "--strict-markers",
   "--full-trace",
+  "--numprocesses=auto",  # pytest-xdist workers: 8, from tests/conftest.py. -n0 (or --pdb) runs tests in this process.
+  "--dist=worksteal",  # Test by test, not module by module: no fixture outlives its test
 ]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 pythonpath = ["src", "."]
 timeout = 30  # pytest-timeout: dumps every thread's stack and fails the test
 # No timeout_method: pytest-timeout's default is signal, or thread on Windows, which has no SIGALRM
+faulthandler_timeout = 25  # Dumps every thread's stack to stderr first: under xdist, the thread method's dump is lost
 filterwarnings = [
   "error",
   "ignore:This process .* is multi-threaded:DeprecationWarning",  # From os.fork(), in tests that fork
@@ -169,3 +173,8 @@ required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.uv.sources]
+# TODO back to PyPI once anyio releases a fix for https://github.com/agronholm/anyio/issues/1534: this is its fix's PR,
+# https://github.com/agronholm/anyio/pull/1535, at the commit tested
+anyio = { git = "https://github.com/xixi-box/anyio", rev = "7c5b7c01338024578a314dd2894eed0750d93059" }
