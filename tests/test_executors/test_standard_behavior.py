@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
 import gc
 import logging
@@ -18,8 +19,10 @@ from datetime import timedelta
 
 import pytest
 
+from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
 from async_anywhere.exceptions import CleanStop, StateTrackerError, EventLoopExecutorStopped, WouldBlock
 from async_anywhere.executors import EventLoopExecutor
+from async_anywhere.executors._thread import ExecutorThread
 from async_anywhere.futures import AwaitableFuture
 from tests.test_executors.utils import AWAITED_BY, BlocksLoop, Works, bridge, running, stop_begun
 
@@ -74,21 +77,11 @@ async def test_executors_state_can_be_required_and_waited_for():
 @pytest.mark.parametrize(
     "kwargs, error, match",
     [
-        # Making a coroutine, but not an async def
-        (dict(main=lambda worker: asyncio.sleep(0)), TypeError, r"^main must be a coroutine function \(an async def\)"),
-        (dict(main=print), TypeError, "^main must be a coroutine function"),
         (dict(idle_timeout="1"), TypeError, "^idle_timeout must be a number of seconds or a timedelta"),
         (dict(idle_timeout=0), ValueError, "^idle_timeout must be positive"),
         (dict(idle_timeout=float("nan")), ValueError, "^idle_timeout must be positive"),
         (dict(idle_timeout=timedelta(0)), ValueError, "^idle_timeout must be positive"),
         (dict(idle_timeout=timedelta(seconds=-1)), ValueError, "^idle_timeout must be positive"),
-        (dict(loop_factory=3), TypeError, "callable"),
-        (dict(loop_factory=lambda: "not a loop"), TypeError, "^loop_factory must make a new event loop"),
-        (
-            dict(loop_factory=lambda: (loop := asyncio.new_event_loop()).close() or loop),
-            TypeError,
-            "^loop_factory made a running or closed event loop",
-        ),
     ],
 )
 def test_arguments_are_checked_as_executors_are_constructed(kwargs, error, match):
@@ -96,6 +89,120 @@ def test_arguments_are_checked_as_executors_are_constructed(kwargs, error, match
     with pytest.raises(error, match=match):
         EventLoopExecutor(**kwargs)
     assert set(threading.enumerate()) <= threads  # Raised before anything started
+
+
+@pytest.fixture
+def fails_as_made(request):
+    """`with fails_as_made(Error, match=...) as logger:` expects constructing an executor with `logger` in the block to
+    raise Error, then joins the executor's thread, named for `logger`, which ends as construction fails."""
+
+    @contextlib.contextmanager
+    def expecting(error: type[BaseException], match: str | None = None):
+        logger = logging.getLogger(f"{__name__}.{request.node.name}")
+        with pytest.raises(error, match=match):
+            yield logger
+        for thread in threading.enumerate():  # Ending without an unhandled error, which pytest would fail the test over
+            if thread.name == logger.name:
+                thread.join(5)
+                assert not thread.is_alive()
+
+    return expecting
+
+
+@pytest.mark.parametrize("kwargs", [dict(main=3), dict(loop_factory=3)], ids=["main", "loop_factory"])
+def test_what_cant_be_called_fails_as_its_called(kwargs, fails_as_made):
+    with fails_as_made(TypeError, match="^'int' object is not callable$") as logger:  # Called on the executor's thread
+        EventLoopExecutor(logger=logger, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "loop_factory, match",
+    [
+        (lambda: "not a loop", "^loop_factory must make a new event loop"),
+        (
+            lambda: (loop := asyncio.new_event_loop()).close() or loop,
+            "^loop_factory made a running or closed event loop",
+        ),
+    ],
+    ids=["not a loop", "closed loop"],
+)
+def test_loop_factories_making_the_wrong_thing_fail_as_made(loop_factory, match, fails_as_made):
+    with fails_as_made(TypeError, match=match) as logger:
+        EventLoopExecutor(loop_factory=loop_factory, logger=logger)
+
+
+def test_mains_returning_what_cant_be_awaited_fail_as_made(fails_as_made):
+    with fails_as_made(TypeError, match="^main must return an awaitable, not None$") as logger:
+        EventLoopExecutor(main=lambda worker: None, logger=logger)
+
+
+def test_mains_waiting_on_their_own_calls_fail_as_made(fails_as_made):
+    with fails_as_made(WouldBlock) as logger:  # Rather than deadlocking the executor's loop
+        EventLoopExecutor(main=lambda worker: worker.submit(asyncio.sleep, 0).result(), logger=logger)
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["returning", "raising"])
+def test_mains_ending_as_theyre_first_awaited_fail_as_made(raises, fails_as_made):
+    async def main(worker):
+        if raises:
+            raise ValueError("at once")
+
+    with fails_as_made(EventLoopExecutorStopped, match="^main task ended as its executor was made$") as logger:
+        try:
+            EventLoopExecutor(main=main, logger=logger)
+        except EventLoopExecutorStopped as raised:  # From what ended it, if anything
+            assert isinstance(raised.__cause__, ValueError) if raises else raised.__cause__ is None
+            raise
+
+
+def test_mains_raising_as_theyre_called_are_logged_as_why_their_executors_stopped(fails_as_made, caplog):
+    with fails_as_made(ZeroDivisionError) as logger:
+        EventLoopExecutor(main=lambda worker: 1 / 0, logger=logger)
+    [stopped] = [record for record in caplog.records if record.name == logger.name]
+    assert stopped.levelno == logging.ERROR and isinstance(stopped.exc_info[1].__cause__, ZeroDivisionError)
+
+
+@pytest.mark.filterwarnings("ignore:coroutine 'sleep' was never awaited:RuntimeWarning")
+def test_mains_stopping_their_executors_as_theyre_called_fail_as_made(fails_as_made):
+    def main(worker):
+        worker.shutdown(wait=False)
+        return asyncio.sleep(0)  # Never awaited, as the executor has stopped, so Python warns as it goes
+
+    with fails_as_made(CleanStop) as logger:  # Stopped as it was made
+        EventLoopExecutor(main=main, logger=logger)
+    gc.collect()  # So Python warns here, where it's expected, rather than in a later test
+
+
+async def test_main_can_be_a_call_on_the_executor_which_the_main_task_awaits():
+    release, calls = AwaitableFuture(), []
+
+    async def finds_its_executor():
+        await release  # Past the constructor, which raises if the executor stops as it's made
+        return EventLoopExecutor.current()
+
+    def main(worker):  # Called as a job, which can make calls, though not wait for them
+        calls.append(worker.submit(finds_its_executor))
+        return calls[0]
+
+    async with running(main=main) as worker:
+        release.set_result(None)
+        why = await worker.wait_for_state(worker.Shutdown)  # As the main task ended once the call did
+    assert type(why) is CleanStop and "main task returned" in why.args[0]
+    assert await calls[0] is worker
+
+
+async def test_main_can_return_any_awaitable_which_the_main_task_awaits():
+    made = AwaitableFuture()
+
+    def main(worker):
+        made.set_result(task := asyncio.get_running_loop().create_task(asyncio.sleep(3600)))
+        return task
+
+    async with running(main=main) as worker:
+        task = await made
+        assert worker._main_task is not task and not task.done()
+        await worker.shutdown(wait=False)
+    assert task.cancelled()  # As the main task awaiting it is, once the executor has stopped
 
 
 class Fetcher:
@@ -150,8 +257,8 @@ async def test_the_parent_task_gets_the_executor_and_bridged_functions_just_thei
         await asyncio.Future()
 
     async with running(main=parent_task) as worker:
-        assert worker._loop.is_running()  # Constructed only once it was
         assert await given is worker
+        assert worker._loop.is_running()  # Running the parent task, which has started
 
         @worker.bridge
         async def free(key):
@@ -675,21 +782,28 @@ async def test_calls_cancelled_before_they_start_never_run():
         assert ran == ["after"] and worker.log.saw(re.compile(r"Not starting \S+\.record: done already")).done()
 
 
+def making_tasks_with(task_factory):
+    """A loop_factory making the loop workers run on by default (asyncio's or uvloop's: see conftest.py), which then
+    makes its tasks with task_factory."""
+
+    def loop_factory():
+        loop = EventLoopExecutor.__init__.__kwdefaults__["loop_factory"]()
+        loop.set_task_factory(task_factory)
+        return loop
+
+    return loop_factory
+
+
 async def test_calls_whose_tasks_cant_be_made_fail_with_why_and_never_run():
-    refusing, ran = True, []
-    make_loop = EventLoopExecutor.__init__.__kwdefaults__["loop_factory"]  # asyncio's or uvloop's: see conftest.py
+    refusing, ran = False, []  # Until the executor is made: main's call is a job too
 
     def refuse_jobs(loop, coro, **kwargs):
         if refusing and coro.__qualname__.startswith("EventLoopExecutor._job["):  # Its jobs': see submit()
             raise RuntimeError("refused")
         return asyncio.Task(coro, loop=loop, **kwargs)
 
-    def loop_factory():
-        loop = make_loop()
-        loop.set_task_factory(refuse_jobs)
-        return loop
-
-    async with running(loop_factory=loop_factory) as worker:
+    async with running(loop_factory=making_tasks_with(refuse_jobs)) as worker:
+        refusing = True
 
         @worker.bridge
         async def record(label):
@@ -707,44 +821,57 @@ async def test_calls_whose_tasks_cant_be_made_fail_with_why_and_never_run():
         assert ran == ["made"]
 
 
-def failed_construction(logger):
-    """Joins the threads of executors named for `logger` whose construction failed: they end as soon as it does."""
-    for thread in threading.enumerate():  # Ending without an unhandled error, which pytest would fail the test over
-        if thread.name == logger.name:
-            thread.join(5)
-            assert not thread.is_alive()
+@pytest.mark.parametrize("refuses_later_tasks", [False, True], ids=["any loop", "refusing later tasks"])
+def test_executors_failing_once_their_loops_are_made_leave_nothing_running(
+    refuses_later_tasks, fails_as_made, monkeypatch
+):
+    loops = []
+
+    def make_task(loop, coro, **kwargs):  # The main task, then maybe no other, as a broken task factory might
+        if refuses_later_tasks and len(loops) > 0:
+            coro.close()  # As Python warns about coroutines dropped unawaited
+            raise RuntimeError("refused")
+        loops.append(loop)
+        return asyncio.Task(coro, loop=loop, **kwargs)
+
+    def refuse(executor):
+        raise RuntimeError("refused")
+
+    monkeypatch.setattr(ForkSafeInstanceTracker, "register_fork_safety", refuse)  # Once its loop and main task are made
+    with fails_as_made(RuntimeError, match="^refused$") as logger:
+        EventLoopExecutor(loop_factory=making_tasks_with(make_task), logger=logger)
+    assert loops[0].is_closed()  # Its main task never started, so warns of nothing
 
 
-def test_executors_on_loops_that_cant_make_tasks_fail_as_made_with_why():
-    make_loop = EventLoopExecutor.__init__.__kwdefaults__["loop_factory"]
-    logger = logging.getLogger(f"{__name__}.cant_make_tasks")  # Its thread's name too
+def test_executors_interrupted_as_they_start_running_their_loops_still_stop(fails_as_made, monkeypatch):
+    run_job, interrupted = ExecutorThread.run_job, []
 
+    def interrupted_once_running(thread, terminal, func, *args, **kwargs):
+        future = run_job(thread, terminal, func, *args, **kwargs)
+        if terminal and len(interrupted) == 0:  # The executor's loop, as the constructor has its thread run it
+            interrupted.append(func)
+            raise KeyboardInterrupt  # As Ctrl+C would, landing just after
+        return future
+
+    monkeypatch.setattr(ExecutorThread, "run_job", interrupted_once_running)
+    with fails_as_made(KeyboardInterrupt) as logger:  # Its thread ending, rather than running its loop for good
+        EventLoopExecutor(logger=logger)
+
+
+def test_executors_on_loops_that_cant_make_tasks_fail_as_made(fails_as_made):
     def refuse(loop, coro, **kwargs):
         coro.close()  # As Python warns about coroutines dropped unawaited
         raise RuntimeError("refused")
 
-    def loop_factory():
-        loop = make_loop()
-        loop.set_task_factory(refuse)
-        return loop
-
-    with pytest.raises(EventLoopExecutorStopped, match=r"main task raised RuntimeError\('refused'\)") as raised:
-        EventLoopExecutor(loop_factory=loop_factory, logger=logger)
-    assert isinstance(raised.value.__cause__, RuntimeError)
-    failed_construction(logger)
+    with fails_as_made(RuntimeError, match=r"^refused$") as logger:  # As the constructor makes its main task
+        EventLoopExecutor(loop_factory=making_tasks_with(refuse), logger=logger)
 
 
 async def test_calls_run_on_loops_with_asyncios_eager_task_factory(executor_loop):
     if executor_loop == "uvloop" and sys.version_info < (3, 14):  # Not in this package's hands
         pytest.skip("On 3.13, uvloop gives the factory eager_start for every task, the executor's own included")
-    make_loop = EventLoopExecutor.__init__.__kwdefaults__["loop_factory"]
-
-    def loop_factory():
-        loop = make_loop()
-        loop.set_task_factory(asyncio.eager_task_factory)  # Which before 3.14 can't take eager_start: see _ExecutorJob
-        return loop
-
-    async with running(loop_factory=loop_factory) as worker:
+    # Which before 3.14 can't take eager_start: see _ExecutorJob
+    async with running(loop_factory=making_tasks_with(asyncio.eager_task_factory)) as worker:
 
         @worker.bridge
         async def job():
@@ -754,13 +881,11 @@ async def test_calls_run_on_loops_with_asyncios_eager_task_factory(executor_loop
         assert await call is call
 
 
-def python_task_loop_factory():
-    # Making the tasks asyncio.Task's pure-Python twin does, as nest_asyncio makes every task. Not an asyncio.Task, and
-    # on 3.14, not seen by asyncio.current_task()
-    make_loop = EventLoopExecutor.__init__.__kwdefaults__["loop_factory"]
-    loop = make_loop()
-    loop.set_task_factory(lambda loop, coro, **kwargs: asyncio.tasks._PyTask(coro, loop=loop, **kwargs))
-    return loop
+# Making the tasks asyncio.Task's pure-Python twin does, as nest_asyncio makes every task. Not an asyncio.Task, and
+# on 3.14, not seen by asyncio.current_task()
+python_task_loop_factory = making_tasks_with(
+    lambda loop, coro, **kwargs: asyncio.tasks._PyTask(coro, loop=loop, **kwargs)
+)
 
 
 @pytest.mark.skipif(sys.version_info >= (3, 14), reason="asyncio.current_task() can't see them from 3.14")
@@ -778,12 +903,10 @@ async def test_calls_run_and_drain_as_ever_on_loops_making_pure_python_tasks():
 
 
 @pytest.mark.skipif(sys.version_info < (3, 14), reason="asyncio.current_task() sees them before 3.14")
-def test_executors_on_loops_making_tasks_current_task_cant_see_fail_as_made_with_why():
-    logger = logging.getLogger(f"{__name__}.current_task_cant_see")
-    with pytest.raises(EventLoopExecutorStopped, match=r"asyncio\.current_task\(\) returned None in a task") as raised:
+def test_executors_on_loops_making_tasks_current_task_cant_see_fail_as_made(fails_as_made):
+    # Raised in main's call, which the executor runs as its first job
+    with fails_as_made(TypeError, match=r"asyncio\.current_task\(\) returned None in a task") as logger:
         EventLoopExecutor(loop_factory=python_task_loop_factory, logger=logger)
-    assert isinstance(raised.value.__cause__, TypeError)
-    failed_construction(logger)
 
 
 class FailsCleanup(Works):

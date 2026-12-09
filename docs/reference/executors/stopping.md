@@ -15,7 +15,7 @@ Executors are stopped in these situations:
 - The executor's [main task](https://async-anywhere.readthedocs.io/en/latest/reference/Glossary.html#term-main-task) returns or raises an exception.
 - [`os.fork()`](https://docs.python.org/3/library/os.html#os.fork) is called: in this case, the executor will register as stopped in the child process, and will continue running as usual in the parent.
 - When the captive event loop used by the executor crashes (e.g. if user code inside the executor calls `asyncio.get_event_loop().close()`, or if any unhandled loop-breaking error occurs).
-- Any code running on the executor's event loop (job or not) raises [`SystemExit`](https://docs.python.org/3/builtins/exceptions.html#SystemExit) or [`KeyboardInterrupt`](https://docs.python.org/3/builtins/exceptions.html#KeyboardInterrupt). Raising other `BaseException`s besides `CancelledError` is unsupported and may also trigger executor crash.
+- Any code running on the executor's event loop (job or not) raises [`SystemExit`](https://docs.python.org/3/builtins/exceptions.html#SystemExit) or [`KeyboardInterrupt`](https://docs.python.org/3/builtins/exceptions.html#KeyboardInterrupt). Raising other `BaseException`s besides `CancelledError` is unsupported and may also cause the executor to crash or become broken.
 
 ## What happens when an executor is stopped?
 
@@ -37,7 +37,7 @@ When an executor is stopped, the following behavior happens:
    > [!NOTE]
    > Any `asyncio.Task`s in the executor that have not completed by this point are left in an indeterminate
    > partially-executed state. Most event loop implementations remove all resources associated with such unfinished
-   > tasks when `.close()`d.
+   > tasks when the loop is `close()`d.
 
 8. The executor is transitioned to the `Shutdown` State.
 9. The executor's captive daemon thread is joined.

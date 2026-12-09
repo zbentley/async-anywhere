@@ -250,7 +250,8 @@ def tracked[T](kind: type[T]) -> set[T]:
     return {
         instance
         for tracker in ForkSafeInstanceTracker.instances
-        for registration in list(tracker)  # A copy, as other threads' objects come and go
+        # Copied under its lock: on free-threaded builds, iterating a set subclass (as list() does) races other threads
+        for registration in set.copy(tracker)
         if isinstance(instance := registration(), kind)
     }
 

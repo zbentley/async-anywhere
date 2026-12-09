@@ -8,8 +8,6 @@ import concurrent.futures
 import contextlib
 import gc
 import os
-import signal
-import sys
 import threading
 import time
 import weakref
@@ -210,33 +208,14 @@ def test_callbacks_on_an_executors_thread_as_it_shuts_down_are_refused_rather_th
         assert issubclass(seen.result(5), EventLoopExecutorStopped)
 
 
-@pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="Interrupts the main thread with signal.pthread_kill()")
 def test_an_executor_whose_get_was_interrupted_as_it_was_made_runs_nothing():
-    main_ident, release, ran = threading.main_thread().ident, AwaitableFuture(), []
-
-    class InterruptsItsMaker(asyncio.SelectorEventLoop):
-        interrupted = False
-
-        def run_until_complete(self, future):
-            if not self.interrupted:  # Its first run, which the constructor waits for to start
-                self.interrupted = True
-                waiting = EventLoopExecutor.current()._runner._condition
-                # Not until main is blocked in Condition.wait()'s try, which only run() below can wake it from: there, the
-                # interrupt comes from its acquire(), and the finally restores the lock, which elsewhere it can unbalance
-                while not (
-                    (frame := sys._current_frames()[main_ident]).f_code is threading.Condition.wait.__code__
-                    and frame.f_locals["self"] is waiting
-                    and "gotit" in frame.f_locals
-                ):
-                    time.sleep(0.001)
-                signal.pthread_kill(main_ident, signal.SIGINT)  # As Ctrl+C would, as get() makes it
-            return super().run_until_complete(future)
-
-    made = []
+    release, ran, threads = AwaitableFuture(), [], []
 
     def loop_factory():
-        made.append(None)
-        return InterruptsItsMaker() if len(made) == 2 else asyncio.new_event_loop()
+        threads.append(threading.current_thread())
+        if len(threads) == 2:  # The second executor's, which get()'s constructor waits for
+            raise KeyboardInterrupt  # As Ctrl+C would: from that wait, as its executor's thread passes it back
+        return asyncio.new_event_loop()
 
     with running_singleton(
         main=cleans_up_until(release, ran), loop_factory=loop_factory, cancel_futures_on_stopping_executors=False
@@ -248,10 +227,11 @@ def test_an_executor_whose_get_was_interrupted_as_it_was_made_runs_nothing():
         before = tracked(EventLoopExecutor)
         with pytest.raises(KeyboardInterrupt):
             singleton.get()
-        [interrupted] = tracked(EventLoopExecutor) - before
-        third = singleton.get()  # Waiting for first too, as the interrupted one does
+        assert len(tracked(EventLoopExecutor) - before) == 0  # Never whole, so never tracked
+        threads[1].join(5)
+        assert not threads[1].is_alive()  # Ended, without running its main
+        third = singleton.get()  # Waiting for first
         release.set_result(None)
-        interrupted.wait_for_state(interrupted.Shutdown).result(5)
         assert singleton.submit(work).result(5) == "done"
         assert ran == [first, third] and singleton.get() is third
 
@@ -365,7 +345,8 @@ def test_shutdown_cant_wait_on_the_executors_own_thread():
 
         worker = singleton.get()
         with pytest.raises(
-            WouldBlock, match=r"Waiting for <bound method EventLoopExecutor\.shutdown .* would deadlock in <Thread"
+            WouldBlock,
+            match=r"Waiting for <bound method EventLoopExecutor\.shutdown .* would deadlock in <ExecutorThread",
         ):
             singleton.submit(stop_waiting).result(5)
         assert worker.state is worker.Running and singleton.get() is worker  # Raising WouldBlock stopped nothing

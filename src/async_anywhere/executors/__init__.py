@@ -7,9 +7,9 @@ import warnings
 from contextvars import Context, ContextVar, copy_context
 from datetime import timedelta
 from functools import partial, update_wrapper
-from inspect import isawaitable, iscoroutinefunction
+from inspect import isawaitable
 from threading import Thread, current_thread, main_thread
-from typing import Any, Callable, ClassVar, Coroutine, Final, Literal, final, Collection
+from typing import Any, Awaitable, Callable, ClassVar, Coroutine, Final, Literal, final, Collection
 
 from attrs import define, field
 from sniffio import current_async_library_cvar
@@ -24,6 +24,7 @@ from async_anywhere.exceptions import (
     EventLoopExecutorForked,
 )
 from async_anywhere.executors._job import _ExecutorJob
+from async_anywhere.executors._thread import ExecutorThread
 from async_anywhere.executors._timer import Timer
 from async_anywhere.futures import AwaitableFuture, UncancellableAwaitableFuture
 from async_anywhere.misc import wait_forever
@@ -139,13 +140,12 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
           event loop <trio:guest-mode>`, e.g. :py:func:`trio.lowlevel.start_guest_run`.
     """
 
-    _parent_task: Callable[[EventLoopExecutor], Coroutine[Any, Any, Any]] = field()
-    _idle_timeout: float = field()
     logger: logging.Logger = field()
     """The logger given to the constructor (see :py:meth:`__init__`), or its default."""
-    # Run by _main() on the executor's thread: until then, work is just queued on it.
-    _loop: asyncio.AbstractEventLoop = field()
     _thread: Thread = field()
+    # Made on its thread: see _make_loop()
+    _loop: asyncio.AbstractEventLoop = field()
+    _main_task: asyncio.Task = field()
     # Where waiting for its futures would deadlock: its own thread, which it adds, and wherever else it's given (the
     # threads of a SingletonEventLoopExecutor's other executors, say, which share one)
     _blocking_checker: BlockingChecker = field()
@@ -160,8 +160,6 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
     # Whether the executor has cancelled (or, with shutdown(cancel_futures=True), is about to cancel) its main task, calls,
     # or what they left running
     _interrupted: Toggleable = field(init=False, factory=Toggleable)
-    # The main task's task, once it has started, which the constructor waits for: see _main()
-    _runner: AwaitableFuture[asyncio.Task] = field(init=False, factory=AwaitableFuture)
 
     Running: ClassVar[Final[State]] = State(initial=True)
     """
@@ -188,30 +186,41 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
     def __init__(
         self,
         *,
-        main: Callable[[EventLoopExecutor], Coroutine[Any, Any, Any]] = wait_forever,
+        main: Callable[[EventLoopExecutor], Awaitable[Any]] = wait_forever,
         idle_timeout: float | timedelta = float("inf"),
         loop_factory: Callable[[], asyncio.AbstractEventLoop] = asyncio.new_event_loop,
         logger: logging.Logger | None = None,
         _blocking_checker=None,  # Should not be set by external callers
     ):
-        """
+        r"""
         When constructed with no arguments, ``EventLoopExecutor`` will operate in the mode that most use-cases probably
         expect: it will never expire or shut itself down, use a new ``asyncio`` event loop, and will allow calls to
         :py:meth:`submit` or ``@bridge`` until :py:meth:`shutdown` is called.
 
         Args:
-            main: The executor's :term:`main task`. A coroutine function (``async def``) that will be wrapped in an
-                :py:obj:`asyncio.Task` and started inside the executor during construction. When this function completes,
-                the executor will stop itself via ``shutdown(wait=False, cancel_futures=True)``; "main" otherwise is
-                treated like a long-running :term:`job` submitted to the executor. Jobs run on the executor will run
-                concurrently with this function.
+            main: The executor's :term:`main task`. Must be a coroutine function (``async def``) or a function that
+                returns something that can be awaited.
 
-                The supplied callable will be invoked only from within a running event loop, and must take a single
-                parameter: the executor itself.
-
-                If no value is supplied, a coroutine that waits for ever is used by default. The default is sufficient
+                If no value is supplied, a coroutine that waits forever is used by default. The default is sufficient
                 for most users: unless you need to run code in the executor that has its own stateful, asynchronous
                 setup and main loop, you probably do not need to set this parameter.
+
+                ``main`` must take a single parameter; the executor instance will be provided in that parameter.
+                Many/most ``main`` implementations will not need to use that parameter; it is provided for convenience
+                so that implementations may themselves call :py:meth:`submit` or :py:meth:`shutdown` or similar if
+                desired.
+
+                ``main`` will be called, and its result wrapped in an :py:obj:`asyncio.Task` and ``await``\ ed, only on
+                the executor's captive loop/thread.
+
+                ``main`` behaves like a long-running :term:`job` submitted to the executor, with one difference: when
+                ``await main(executor)`` completes, the executor will stop itself via
+                ``shutdown(wait=False, cancel_futures=True)``.
+
+                Construction waits for the synchronous call to ``main()`` to return, so it should not unduly block
+                before returning an awaitable. If ``main(executor)`` raises, or returns something that can't be awaited
+                or errors immediately when awaited, construction will fail.
+
             idle_timeout: An amount of time spent idle, after which the executor will stop itself via
                 ``shutdown(wait=False)``. The time-spent-idle tracker resets every time a job is submitted to an
                 executor. An executor will never expire while a job is running. Must be a positive
@@ -219,9 +228,16 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
 
                 Defaults to ``float("inf")``, i.e. never time out.
             loop_factory: A callable which creates a new event loop that the executor will use in its captive thread.
-                This callable must not return a reference to a loop that is in use anywhere else, and must not return a
-                loop that is in any way bound to the current thread, as the executor may construct the loop in a
-                different thread than the one that runs it.
+
+                This function will only be called on the executor's captive thread. It is not recommended to return an
+                event loop from this function that was constructed on a different thread, as many event loop
+                implementations bind to thread-specific or global state when constructed.
+
+                Retrieving the running event loop inside an executor and then interacting with it from other threads is
+                not supported and may break the executor.
+
+                Construction waits for ``loop_factory()`` to return, so it should not unduly block. If it fails or
+                returns something other than an event loop, construction will fail.
 
                 Defaults to ``asyncio.new_event_loop``.
             logger: A logger that the executor will use to log lifecycle events (certain failures and stop conditions).
@@ -233,54 +249,49 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
                     Using this logger must not unduly block the event loop. Loggers that wait on network services or
                     slow disks can cause the executor to hang.
         """
-        # Checked before the loop is made, so that raising for a bad argument leaves nothing to clean up
-        if not iscoroutinefunction(main):
-            raise TypeError(f"main must be a coroutine function (an async def), not {main!r}")
-        if isinstance(idle_timeout, timedelta):
-            idle_timeout = idle_timeout.total_seconds()
-        if not isinstance(idle_timeout, (int, float)):
-            raise TypeError(f"idle_timeout must be a number of seconds or a timedelta, not {idle_timeout!r}")
-        if not idle_timeout > 0:  # NaN too
-            raise ValueError(f"idle_timeout must be positive, not {idle_timeout!r}")
+        # Construct the timer and validate the timeout
+        expiry = Timer(seconds=idle_timeout, callback=lambda: self._clean_stop("expired") and self._interrupt(True))
         if logger is None:
             logger = logging.getLogger(EventLoopExecutor.__qualname__)
-        loop = loop_factory()
-        if not isinstance(loop, asyncio.AbstractEventLoop):
-            raise TypeError(f"loop_factory must make a new event loop, not {loop!r}")
-        if loop.is_running() or loop.is_closed():
-            raise TypeError(f"loop_factory made a running or closed event loop: {loop!r}")
 
         super().__init__()
-        self._condition.replace_value(set())  # Its jobs: see _condition
-        # Explicitly given a fresh context, holding just the executor, which run()'s task copies (otherwise it's dependent
-        # on the widely-considered-surprising sys.thread_inherit_context flag).
-        context = Context()
-        context.run(_current_executor.set, self)
-        # TODO: setting the executor in the context early/eagerly via the context= argument to Thread causes reference
-        # loops, GC load, and potentially-immortal stopped executor instances, since thread context objects are not
-        # garbage collected when we need them to be.
-        thread = Thread(target=context.run, args=(self._main,), name=logger.name, daemon=True)
-        blocking_checker = BlockingChecker() if _blocking_checker is None else _blocking_checker
-        blocking_checker.add(thread)  # Prevent blocking waits on the captive thread
-        self.__attrs_init__(
-            parent_task=main,
-            idle_timeout=idle_timeout,
-            logger=logger,
-            loop=loop,
-            thread=thread,
-            blocking_checker=blocking_checker,
-            expiry=Timer(loop=loop, callback=lambda: self._clean_stop("expired") and self._interrupt(True)),
-            cancellation_forwarder=self._forward_cancellations,
-        )
-        ForkSafeInstanceTracker.register_fork_safety(self)
+        self._condition.replace_value(set())  # Set the job-tracking structure, protected by the lock.
+        thread = ExecutorThread(name=logger.name)  # Start a new captive daemon thread
+        made = None
         try:
-            thread.start()
-            self._runner.result()  # Wait for the captive thread to signal that it's ready and running the event loop
+            made = thread.run_job(False, thread.make_loop, self, loop_factory)
+            blocking_checker = BlockingChecker() if _blocking_checker is None else _blocking_checker
+            blocking_checker.add(thread)  # Prevent blocking waits on the captive thread
+            main_task, returned = made.result()
+            self.__attrs_init__(
+                logger=logger,
+                thread=thread,
+                loop=returned.get_loop(),
+                main_task=main_task,
+                blocking_checker=blocking_checker,
+                expiry=expiry,
+                cancellation_forwarder=self._forward_cancellations,
+            )
+            ForkSafeInstanceTracker.register_fork_safety(self)
+            returned.add_done_callback(
+                lambda done: done.cancelled() or self._log(logging.DEBUG, "Started", stacklevel=2)
+            )
+            # Once an executor is fully constructed, kick off its main task and, if it's awaitable, leave it running
+            # for the remainder of the executor's lifecycle.
+            try:
+                thread.run_job(True, self._main)
+                # Until now, _main is waiting for a task object to run; give it the user-supplied main task and make
+                # sure it can await it for at least one step, erroring if that fails:
+                Context().run(self.submit, thread.call_main, self, main, returned).result()
+            except BaseException as ex:
+                self._unclean_stop(f"constructor raised {ex!r}", ex)
+                self.shutdown(wait=False)
+                raise
         except BaseException:
             # Any error during construction (e.g. KeyboardInterrupt) risks leaving a background thread running on the
             # system, expecting work. While this class can't be made interrupt-safe generally, it is easy to signal for
             # thread shutdown when loop-existential errors occur early in the executor's lifecycle, so we do that here.
-            self.shutdown(wait=False)
+            thread.run_job(True, thread.abandon, made)  # Its last call, unless _main() was queued above
             raise
 
     def submit[**P, T](
@@ -521,6 +532,8 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
         # WARNING: in certain cases, this is vulnerable to PID wraparound. Its current callers are not vulnerable, but
         # addition additional ones might be.
         # TODO assess PID wraparound risk.
+        # TODO if the main thread returns, will there be an instant where the daemon thread's running and claims that
+        #   it is the main thread?
         return self._thread is main_thread()
 
     # TODO doc inherit signature somehow; we don't care about the signature in this subclass override.
@@ -746,37 +759,27 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
                 self._fail(job)  # Abandoned (or here, in a forked process)
 
     def _main(self):
-        async def run():
-            if (task := asyncio.current_task()) is None:
-                raise TypeError(
-                    "Invariant violation: asyncio.current_task() returned None in a task (known defective patterns using nest-asyncio may be present)"
-                )
-            self._expiry.reset(self._idle_timeout)  # "Reset that clock!" - Idris Elba
-            self._log(logging.DEBUG, "Started, with an idle timeout of %ss", self._idle_timeout, stacklevel=2)
-            self._runner.set_result(task)
-            await self._parent_task(self)
-
         loop = self._loop
         try:
             try:
-                loop.run_until_complete(loop.create_task(run()))
+                loop.run_until_complete(self._main_task)
             except (Exception, asyncio.CancelledError) as ex:
                 # If a stop came first, it has recorded why already, so this does nothing. Otherwise, the main task
                 # raised (CancelledError included) of its own accord.
                 stopping = self._unclean_stop(f"main task raised {ex!r}", ex)
             else:
                 stopping = self._clean_stop("main task returned")
+
             if stopping:
                 # The main task ending was the stop, so it interrupts calls, as shutdown(cancel_futures=True) would
                 self._interrupt(True)
-            if self._runner.done():  # Else the main task never ran, so nothing could be submitted: nothing to drain
-                # One turn runs the start()s posted so far, whose calls _job() fails as interrupted; _finalize() fails any never started
-                loop.run_until_complete(asyncio.sleep(0))
-                # Let calls still in flight finish (or, if they were interrupted, clean up) before re-cancelling them and
-                # aborting them.
-                if len(tasks := self._tasks) > 0:
-                    self._log(logging.DEBUG, "Waiting for %d jobs to finish", len(tasks), stacklevel=2)
-                    loop.run_until_complete(asyncio.wait(tasks))
+            # One turn runs the start()s posted so far, whose calls _job() fails as interrupted; _finalize() fails any never started
+            loop.run_until_complete(asyncio.sleep(0))
+            # Let calls still in flight finish (or, if they were interrupted, clean up) before re-cancelling them and
+            # aborting them.
+            if len(tasks := self._tasks) > 0:
+                self._log(logging.DEBUG, "Waiting for %d jobs to finish", len(tasks), stacklevel=2)
+                loop.run_until_complete(asyncio.wait(tasks))
         except BaseException as exc:
             # Should never happen, except for a KeyboardInterrupt or SystemExit from the main task or a call: asyncio
             # lets those escape the loop from any task. Record the crash (logging it, if it's the first stop), so that
@@ -784,16 +787,11 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             self._unclean_stop("the executor's event loop crashed", exc)
             raise
         finally:
-            ran = self._runner.done()  # Else nothing ran on the loop to clean up after, nor might its tasks be made
-            # If run() couldn't launch at all for whatever reason (e.g. a user-supplied event loop that could not be
-            # run), fail the runner future. The constructor waits on that future as a signal that the executor's ready;
-            # failures here will crash the constructor with an informative error.
-            self._fail(self._runner)
             # Not in a process forked from a call: its copy of the loop would run cleanup that talks over the parent's
             # sockets, and closing it may unregister fds from the epoll it shares with the parent
             forked = self._forked
             try:
-                if ran and not forked:
+                if not forked:
                     # TODO log the non-call/non-run tasks this cancels
                     tasks = asyncio.all_tasks(loop)
                     # Calls among them (after a crash) tell their waiters why: see _job()
@@ -810,11 +808,9 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
             finally:
                 self._finalize()
                 if not forked:  # Else a process forked from a call, whose fork handler has finished it
-                    self._loop.close()  # Shuts the executor down without waiting, if it hasn't been already
+                    loop.close()  # Shuts the executor down without waiting, if it hasn't been already
                     # The very last action: shutdown()'s waiters wait for it
                     self._transition(self.Shutdown, self.last_transition[2])
-                # Last, as its callbacks may call current(): the thread keeps its context, which would keep the executor alive
-                _current_executor.set(None)
 
     def _interrupt(self, again: bool):
         # Once the executor has stopped: cancels the main task and every call in flight. Each time with `again` (for
@@ -823,8 +819,7 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
         if again or not self._interrupted:
             self._interrupted.set()  # Even with none to cancel, so calls not yet started never start: see _job()
             tasks = self._tasks
-            if self._runner.done() and self._runner.exception(timeout=0) is None:  # Else the main task never ran
-                tasks.append(self._runner.result(timeout=0))
+            tasks.append(self._main_task)
             for task in tasks:
                 task.cancel()
             self._log(logging.DEBUG, "Interrupted: cancelled %d tasks", len(tasks), stacklevel=2)
@@ -839,7 +834,7 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
 
         # We're a little precious about performance in this method since it's on the hot path:
         task, expiry = asyncio.current_task(), self._expiry
-        expiry.reset(None)  # Suspend the idle timeout
+        expiry.suspend()  # The idle timeout
         try:
             # If the job was cancelled by its caller or failed by the executor e.g. forking, do nothing.
             # Named by fn: with no task when start() runs this by hand, as a task factory raised
@@ -903,7 +898,7 @@ class EventLoopExecutor(concurrent.futures.Executor, WaitableStateTracker):
                 # there being no calls then), on whichever thread records it, rather than as the last call ends.
                 if stopping:
                     self._interrupt(False)
-                expiry.reset(self._idle_timeout)
+                expiry.restart()
 
 
 __all__ = ["EventLoopExecutor"]

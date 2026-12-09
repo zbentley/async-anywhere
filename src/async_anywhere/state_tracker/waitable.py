@@ -143,12 +143,14 @@ class WaitableStateTracker[T](StateTracker, ABC):
             result = (old_state, target, data)
             _set_last_transition(self, result)
             old_waiters = self._waiters[target]
-            waiters = tuple(old_waiters)  # Not copy() because we don't need to hash
+            # Copied in one step: dropped waiters discard themselves unlocked, which 3.13's WeakSet iteration can race
+            waiters = old_waiters.data.copy()
             old_waiters.clear()
             self._after_state_change(old_state, target, data)
 
-        for future in waiters:
-            future.set_result_if_not_done(result)
+        for waiter in waiters:
+            if (future := waiter()) is not None:
+                future.set_result_if_not_done(result)
         return old_state
 
 

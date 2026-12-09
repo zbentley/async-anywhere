@@ -87,6 +87,8 @@ class Held(Expiring):
     blocked_for = 0
 
     async def _run(self):
+        await asyncio.sleep(0)  # Its constructor waits for this first step, so the test can't mark "called" till then
+        self.mark("blocking")
         self.reached("called").result(5)
         time.sleep(self.blocked_for)
         await self.runloop
@@ -108,6 +110,7 @@ class BlockedAtFirst(Held):
 
 async def test_calls_made_before_expiry_hold_it_off_though_the_loop_is_blocked(executor_loop):
     async with running(BlockedAtFirst) as worker:
+        await worker.reached("blocking")  # So the call is queued as the loop is blocked, not before that step ran
         call = worker.work()
         worker.mark("called")
         # Accepted, so it holds off the overdue countdown, though uvloop runs overdue timers before callbacks queued
@@ -469,6 +472,7 @@ async def test_drain_refuses_new_calls_and_lets_calls_in_flight_finish():
 
 class CallsThenStops(Works):
     async def _run(self):
+        await self.runloop  # Past the constructor, which raises if the executor stops as it's made
         self.call = self.work(0.01, "finished")
         await stop_begun(self)
 
@@ -481,6 +485,7 @@ async def test_calls_made_just_before_a_drain_finish(scale):
             assert stopped.args == ("(waiting for running jobs) manually stopped",)
             assert await call == "finished"
     async with running(CallsThenStops) as worker:  # Likewise on the worker's own thread
+        worker.runloop.set_result(None)
         await worker.reached("stopped")
         assert reason(worker) == "(waiting for running jobs) manually stopped"
         assert await worker.call == "finished"
@@ -605,7 +610,8 @@ class Stops(Works):
 async def test_shutdown_cant_wait_on_the_executors_own_thread():
     async with running(Stops) as worker:
         with pytest.raises(
-            WouldBlock, match=r"Waiting for <bound method EventLoopExecutor\.shutdown .* would deadlock in <Thread"
+            WouldBlock,
+            match=r"Waiting for <bound method EventLoopExecutor\.shutdown .* would deadlock in <ExecutorThread",
         ):
             await worker.stop_waiting()
         assert worker.state is worker.Running
@@ -679,26 +685,25 @@ async def test_cancelling_a_call_cancels_its_job_though_a_callback_added_before_
 
 
 @pytest.mark.skipif(not hasattr(signal, "pthread_kill"), reason="Interrupts the main thread with signal.pthread_kill()")
-def test_an_executor_interrupted_as_its_made_is_stopped_once_it_has_started():
-    main, name = threading.main_thread().ident, "interrupted-as-its-made"
+def test_an_executor_interrupted_as_its_made_closes_what_it_made():
+    main, made = threading.main_thread().ident, []
 
-    class InterruptsItsMaker(asyncio.SelectorEventLoop):
-        interrupted = False
-
-        def run_until_complete(self, future):
-            if not self.interrupted:  # Its first run, which the constructor waits for to start
-                self.interrupted = True
-                signal.pthread_kill(main, signal.SIGINT)  # As Ctrl+C would, as the constructor waits
-                time.sleep(0.1)
-            return super().run_until_complete(future)
+    def interrupts_its_maker():  # Making its loop, which the constructor waits for
+        made.append(threading.current_thread())
+        signal.pthread_kill(main, signal.SIGINT)  # As Ctrl+C would, as the constructor waits
+        time.sleep(0.1)
+        made.append(loop := asyncio.new_event_loop())
+        return loop
 
     before = tracked(EventLoopExecutor)
     with pytest.raises((KeyboardInterrupt, RuntimeError)) as raised:
-        EventLoopExecutor(loop_factory=InterruptsItsMaker, logger=logging.getLogger(name))
+        EventLoopExecutor(loop_factory=interrupts_its_maker)
     # Or as RuntimeError's context, if it landed as a wait let go of its lock: see async_anywhere._util.ConditionProtected.__enter__()
     assert KeyboardInterrupt in (type(raised.value), type(raised.value.__context__))
-    [worker] = tracked(EventLoopExecutor) - before
-    assert type(worker.wait_for_state(worker.Shutdown).result(2)) is CleanStop  # Rather than left running unreachable
+    assert len(tracked(EventLoopExecutor) - before) == 0  # Never whole, so never tracked
+    made[0].join(2)
+    [thread, loop] = made
+    assert not thread.is_alive() and loop.is_closed()  # Rather than left running unreachable
 
 
 async def test_a_call_from_a_handler_logging_the_stop_is_refused_rather_than_deadlocking():

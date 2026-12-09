@@ -141,7 +141,8 @@ def strict_teardown(request, caplog):
     before = WeakSet(tracked(EventLoopExecutor))
     yield
     problems = []
-    for worker in tracked(EventLoopExecutor) - set(before):
+    # By membership: iterating a WeakSet races other threads freeing what's in it (before 3.14, whose iteration copies)
+    for worker in [worker for worker in tracked(EventLoopExecutor) if worker not in before]:
         if worker.state is not worker.Shutdown:
             problems.append(f"{worker!r} was left running")
             with suppress(BaseException):
