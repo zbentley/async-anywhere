@@ -18,6 +18,7 @@ from datetime import timedelta
 
 import pytest
 
+from async_anywhere._util.fork_safety import ForkSafeInstanceTracker
 from async_anywhere.exceptions import CleanStop, StateTrackerError, EventLoopExecutorStopped, WouldBlock
 from async_anywhere.executors import EventLoopExecutor
 from async_anywhere.futures import AwaitableFuture
@@ -780,6 +781,26 @@ def failed_construction(logger):
         if thread.name == logger.name:
             thread.join(5)
             assert not thread.is_alive()
+
+
+def test_executors_failing_once_their_loops_are_made_leave_nothing_running(monkeypatch, request):
+    made = []
+
+    def loop_factory():
+        made.append(loop := asyncio.new_event_loop())
+        return loop
+
+    def refuse(instance):
+        raise RuntimeError("refused")
+
+    monkeypatch.setattr(
+        ForkSafeInstanceTracker, "register_fork_safety", refuse
+    )  # After the loop and main task are made
+    logger = logging.getLogger(f"{__name__}.{request.node.name}")  # Its thread's name too
+    with pytest.raises(RuntimeError, match="^refused$"):
+        EventLoopExecutor(loop_factory=loop_factory, logger=logger)
+    failed_construction(logger)
+    assert made[0].is_closed()  # Its main task never started, so warns of nothing
 
 
 def test_executors_on_loops_that_cant_make_tasks_fail_as_made():

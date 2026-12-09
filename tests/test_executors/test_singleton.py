@@ -346,7 +346,7 @@ def test_shutdown_cant_wait_on_the_executors_own_thread():
         worker = singleton.get()
         with pytest.raises(
             WouldBlock,
-            match=r"Waiting for <bound method EventLoopExecutor\.shutdown .* would deadlock in <_ExecutorThread",
+            match=r"Waiting for <bound method EventLoopExecutor\.shutdown .* would deadlock in <ExecutorThread",
         ):
             singleton.submit(stop_waiting).result(5)
         assert worker.state is worker.Running and singleton.get() is worker  # Raising WouldBlock stopped nothing

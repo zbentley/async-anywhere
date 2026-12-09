@@ -147,7 +147,7 @@ class SingletonEventLoopExecutor(Executor):
                     ...
                 if current is new and new.state is new.Running:  # Else it returns, stopping the executor
                     # Restarting its idle countdown, from run(), as this blocked: in the same step, so it can't fire first
-                    new._expiry.reset(new._idle_timeout)
+                    new._expiry.restart()
                     return await main(new)
 
             kwargs = {

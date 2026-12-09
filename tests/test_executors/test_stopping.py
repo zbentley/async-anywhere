@@ -604,7 +604,7 @@ async def test_shutdown_cant_wait_on_the_executors_own_thread():
     async with running(Stops) as worker:
         with pytest.raises(
             WouldBlock,
-            match=r"Waiting for <bound method EventLoopExecutor\.shutdown .* would deadlock in <_ExecutorThread",
+            match=r"Waiting for <bound method EventLoopExecutor\.shutdown .* would deadlock in <ExecutorThread",
         ):
             await worker.stop_waiting()
         assert worker.state is worker.Running
