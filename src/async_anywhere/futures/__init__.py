@@ -354,7 +354,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         Attempts to cancel this future.
 
         Returns:
-            True if the cancellation was recieved/accepted, False otherwise (e.g. if the future has already
+            True if the cancellation was received/accepted, False otherwise (e.g. if the future has already
             :term:`completed` or if it is an :py:class:`UncancellableAwaitableFuture`).
         """
 
@@ -747,7 +747,7 @@ class AwaitableFuture[T](concurrent.futures.Future[T], StateTracker, Awaitable[T
         return self._last_transition[1].terminal
 
     def cancelled(self) -> bool:
-        """Returns True if this future was :term:`completed` by being cancelled False otherwise."""
+        """Returns True if this future was :term:`completed` by being cancelled, False otherwise."""
         return self._last_transition[1] is self._Cancelled
 
     # See _state. Cancelling notifies concurrent.futures' waiters at once, so it's never just CANCELLED.

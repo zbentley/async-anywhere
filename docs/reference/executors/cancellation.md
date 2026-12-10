@@ -41,7 +41,8 @@ variety of situations, listed below.
 5. Code inside the job cancels it via `executor.current_job().cancel()`, with the same effect as its caller cancelling
    it.
 6. Code cancels the job's [`asyncio.Task`](https://docs.python.org/3/library/asyncio-task.html#asyncio.Task) directly
-   (e.g. via `asyncio.current_task().cancel()` in the job). The job's future is cancelled once the job finishes.
+   (e.g. via `asyncio.current_task().cancel()` in the job). The job's future is cancelled once the job finishes, unless
+   the job handles that cancellation (e.g. catches the `CancelledError` and returns a value).
 7. An [`asyncio.CancelledError`](https://docs.python.org/3/library/asyncio-exceptions.html#asyncio.CancelledError)
    escapes the job without anything having cancelled it (e.g. the job awaits something that was cancelled). As with an
    [`asyncio.Task`](https://docs.python.org/3/library/asyncio-task.html#asyncio.Task), the job's future is cancelled.
@@ -61,8 +62,8 @@ An executor's [main task](https://async-anywhere.readthedocs.io/en/latest/refere
 - The idle timeout expires (which means the executor is running no jobs and has been idle for that amount of time).
 - `EventLoopExecutor.shutdown(cancel_futures=True)` is called.
 - `EventLoopExecutor.shutdown(cancel_futures=False)` is called, once no in-progress [job](https://async-anywhere.readthedocs.io/en/latest/reference/Glossary.html#term-job)s are running. This
-  cancellation will only be sent to the main task once, and will only be sent if that task has not been cancelled
-  for any other reason.
+  cancellation will only be sent to the main task once, and will only be sent if the executor has not already
+  cancelled that task.
 - The executor finishes [shutting down](https://async-anywhere.readthedocs.io/en/latest/reference/executors/stopping.html), if tasks have not completed in response to prior cancellations.
 
 ## Non-job/non-main-task Cancellation
@@ -114,7 +115,7 @@ that cancellation reaches the Trio code, and how cancellations in Trio are handl
 When a Trio-using [job](https://async-anywhere.readthedocs.io/en/latest/reference/Glossary.html#term-job)'s `AwaitableFuture` is cancelled (e.g. by its caller, or by
 `EventLoopExecutor.shutdown(cancel_futures=True)`):
 
-1. The job's `AwaitableFuture` is cancelled immediately: code waiting on it gets a `CancelledError` at once, without
+1. The job's `AwaitableFuture` is cancelled and completed immediately: code waiting on it gets a `CancelledError` at once, without
    waiting for the Trio code to finish.
 2. The job's [`asyncio.Task`](https://docs.python.org/3/library/asyncio-task.html#asyncio.Task) inside the executor is
    cancelled, as for any job. While it can be waited on to completion, the end result of the wait/`await` will be a
